@@ -334,7 +334,7 @@ def forwarded_start(lines: list[str], end: int) -> int:
         line = lines[end - 1].rstrip()
         # A whole one-line forward, quoted or not: the connector quotes every line of a post
         # that's a quote itself, its forwards too (dry run 4, #163).
-        if not line.strip() or FORWARDED.fullmatch(unquoted(line)):
+        if is_blank(line) or FORWARDED.fullmatch(unquoted(line)):
             end -= 1
         elif line.endswith(FORWARDED_END):
             start = forward_opening(lines, end - 1)
@@ -366,7 +366,7 @@ def split_tail(lines: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
     end = forwarded_start(lines, len(lines))
     forwarded = trim_blank(lines[end:])
     text, meta = lines[:end], {}
-    while text and (not text[-1].strip() or detail_line(text[-1])):
+    while text and (is_blank(text[-1]) or detail_line(text[-1])):
         if detail := detail_line(text.pop()):
             # The scan runs from the end, so the first one found is the connector's own line.
             # A look-alike typed higher up in the text can't overwrite it.
@@ -418,6 +418,13 @@ def unquoted(line: str) -> str:
     return line[QUOTE_MARKS.match(line).end() :]
 
 
+def is_blank(line: str) -> bool:
+    """Whether a line is empty, or only spaces, tabs and quote marks ("> ", "&gt;"): the
+    blank line of a post the connector quotes line by line (#163). The scans for detail lines
+    and forwards pass it as they pass a blank line."""
+    return not unquoted(line)
+
+
 def is_forward_opening(line: str) -> bool:
     return unquoted(line).startswith(FORWARD_OPENING)
 
@@ -461,7 +468,7 @@ def thread_place_at(lines: list[str]) -> tuple[int | None, bool]:
             # A one-line forward is its own: the scan goes on from the line above it.
             i = openings[0] if openings and not is_forward_opening(line) else i - 1
         elif (
-            not line.strip()
+            is_blank(line)
             or FORWARDED.fullmatch(line)
             or DETAIL_START.match(unquoted(line))
             or is_forward_opening(line)
@@ -481,7 +488,7 @@ def passed_above(line: str) -> bool:
     """For the guard, above a forward's opening: a blank line, or a detail line other than a
     Thread one, in the parser's shape or starting like one (DETAIL_START)."""
     line = line.rstrip()
-    if not line.strip():
+    if is_blank(line):
         return True
     if thread_detail(line):
         return False

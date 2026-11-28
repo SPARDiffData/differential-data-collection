@@ -1097,3 +1097,36 @@ def test_a_thread_line_above_a_forwards_last_line_in_any_shape_is_read_or_refuse
     page = channel_page(MIN_START + rest)
     [post], _ = parse_result(CHANNEL_TOOL, {}, page)
     assert post.replies == 3 or unread_thread_lines(page) == 1
+
+
+# #163 re-review: in a quoted post, a line of quote marks only is a blank line. It can't hide
+# a real Thread line from the parser and the guard.
+QUOTED_FORWARD = f"Forwarded message from A ({ARCHIVES}/C0FAKE001/p1700000000000100): one{FWD_TAIL}"
+QUOTED_FORWARD_TWO = (
+    f"Forwarded message from B ({ARCHIVES}/C0FAKE002/p1700000000000200): two{FWD_TAIL}"
+)
+
+
+@pytest.mark.parametrize("blank", [">", "> ", "&gt;", "&gt; ", "> >", "  >"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        ["hello", "Thread: 9 replies (latest: x)", "BLANK", QUOTED_FORWARD],
+        ["hello", "Thread: 9 replies (latest: x)", QUOTED_FORWARD, "BLANK", QUOTED_FORWARD_TWO],
+        ["hello", "Thread: 9 replies (latest: x)", QUOTED_FORWARD, "BLANK"],
+        ["hello", "Thread: 9 replies (latest: x)", "BLANK", "Reactions: eyes (1)", QUOTED_FORWARD],
+    ],
+)
+def test_must_refuse_1_a_quote_marks_only_line_never_hides_the_thread_line(blank, layout):
+    lines = [blank if line == "BLANK" else f"> {line}" for line in layout]
+    page = channel_page("\n".join(lines))
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.replies == 9 or unread_thread_lines(page) == 1, "\n".join(lines)
+    assert post.replies == 9  # read, in fact: a quoted blank line is a blank line
+    assert unread_thread_lines(page) == 0
+
+
+def test_a_quote_marks_only_line_in_a_posts_own_text_stays_in_it():
+    body = "> hello\n>\n> more\n> Thread: 2 replies (latest: x)"
+    [post], _ = parse_result(CHANNEL_TOOL, {}, channel_page(body))
+    assert (post.text, post.replies) == ("> hello\n>\n> more", 2)
