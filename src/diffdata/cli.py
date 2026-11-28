@@ -1,6 +1,6 @@
 """The `diffdata` command.
 
-`setup` (ENG-1, CON-1, STO-1), `check` (ENG-1), `clean-history` (CON-5, #150), `admin
+`setup` (ENG-1, CON-1, STO-1), `check` and `settings` (ENG-1), `clean-history` (CON-5, #150), `admin
 add-team` and `optouts` (STO-1, CON-4, for the project team), `discover slack` (DIS-1),
 `consent` (CON-1, CON-3), `collect google-docs` (COL-4, COL-5), `scrub` (SCR-1, SCR-2) and
 `push` (STO-1, STO-2, STO-3) and `export` (#128: all of these in one run) are built.
@@ -43,6 +43,10 @@ COMMANDS = {
         "Check what you need is installed, and that setup is done. Changes nothing.",
         "ENG-1",
     ),
+    "settings": (
+        "Show your settings from config.toml, and how to change them. Changes nothing.",
+        "ENG-1, CON-1",
+    ),
     "admin": (
         "For the project team: set up a pilot team's folder, upload key and team file, and "
         "write its opt-out list on day 7.",
@@ -84,6 +88,8 @@ SLACK_STEPS = {
     "canvases-due": "List the canvases this run should read, and why (run by /slack-export).",
     "build": "Build the message store and the markdown view from the inbox, then close the run.",
     "abort": "Close the open export run without building.",
+    "finished": "Tell diffdata export that Claude has finished (run by the Stop hook; only "
+    "acts under the export).",
 }
 # Typed by a person in a terminal: both refuse to run anywhere else, as in Claude's tools.
 CONSENT_STEPS = {
@@ -210,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_setup(args)
     if args.command == "check":
         return producer_check.check()
+    if args.command == "settings":
+        return producer_setup.show_settings()
     if args.command == "admin":
         return run_admin(args)
     if args.command == "discover":
@@ -334,6 +342,8 @@ def run_slack_step(args: argparse.Namespace) -> int:
         return slack_inbox.check_from_hook(sys.stdin.buffer.read())
     if args.step == "save":
         return slack_inbox.save_from_hook(sys.stdin.buffer.read())
+    if args.step == "finished":
+        return producer_export.claude_finished(sys.stdin.buffer.read())
     try:
         config = load_config()
         if args.step == "channels":

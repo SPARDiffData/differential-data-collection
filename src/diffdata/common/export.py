@@ -13,13 +13,21 @@ It runs in the producer's own terminal, in this order:
   7  runs clean-history, after the Claude Code it started has ended
 
 Claude Code opens interactively, with only the slash command as its prompt, in the repo
-folder, so the repo's rules, hooks and deny list apply. The producer types /exit when it's
-done. Its environment also has DIFFDATA_EXPORT=1, which changes only what /slack-export says
-last: `discover slack channels` tells it, and it then ends with the line to type to come
-back here instead of commands to run (#159). After Claude closes, the export says where it
-is and what comes next. Whether a step worked is read from the files the export writes (the
-closed run in slack/runs/), not from what Claude says. Headless `claude -p` would need a
-permission flag for the command's tools, which must-refuse 4 rules out.
+folder, so the repo's rules, hooks and deny list apply. Its environment also has
+DIFFDATA_EXPORT=1, which changes only what /slack-export says last: `discover slack channels`
+tells it, and it then ends with the line to type to come back here instead of commands to run
+(#159). When Claude ends its turn with that line, /slack-export's Stop hook (`discover slack
+finished`, claude_finished() here, in the command's frontmatter, so only in a session that
+ran it) leaves a mark in a folder this export made for that one
+Claude Code, and the export closes it (#161). The hook does nothing without DIFFDATA_EXPORT,
+or when Claude's last line is anything else, such as a question; Claude Code doesn't run Stop
+hooks while it waits on a permission prompt. If the mark never comes (an older Claude Code
+without the hook's last_assistant_message), the producer types /exit as before. After Claude
+closes, the export says where it is and what comes next. After a stop, it says nothing was
+uploaded and offers clean-history, since Claude read the channel. Whether a step worked is
+read from the files the export writes (the closed run in slack/runs/), not from what Claude
+says. Headless `claude -p` would need a permission flag for the command's tools, which
+must-refuse 4 rules out.
 
 Run again after stopping, it starts at the first unfinished step, worked out from files the
 tool already writes: an export built after the last complete push (slack/runs/ and pushes/)
@@ -37,12 +45,19 @@ What it refuses (#128, must-refuse list, approved on 2026-11-26):
   6  to clear history while the Claude Code it started still runs: each run is waited for
   (7 is the installer's, in PR A.)
   8  to print anything private: every step prints counts, and paths on this computer
+
+And #161's (approved on 2026-11-28): the Stop hook acts only under DIFFDATA_EXPORT, only on
+the Claude Code the export started, and never while Claude waits for the person (4); and
+clean-history after a stop keeps its own refusals and typed yes (5).
 """
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,14 +75,39 @@ from diffdata.store.backend import StoreError
 
 try:
     import termios  # macOS and Linux
+
+    TERMINAL_ERRORS: tuple[type[BaseException], ...] = (
+        OSError,
+        ValueError,
+        AttributeError,
+        termios.error,
+    )
 except ImportError:  # Windows
     termios = None
+    TERMINAL_ERRORS = (OSError, ValueError, AttributeError)
 
 REPO = history.REPO
 # Set in the environment of the Claude Code this starts, and nowhere else (#159).
 EXPORT_ENV = "DIFFDATA_EXPORT"
 # What `discover slack channels` prints first when it is set, for /slack-export's last words.
 UNDER_EXPORT = "Under diffdata export."
+# Where the Stop hook leaves its mark (#161): a file of this name in a folder the export
+# made, whose name starts with DONE_PREFIX. Set in the started Claude Code's environment only.
+DONE_ENV = "DIFFDATA_EXPORT_DONE"
+DONE_PREFIX = "diffdata-export-"
+DONE_NAME = "claude-finished"
+# /slack-export's last line under the export: after a stop, a test run, or an export.
+CLOSING_LINE = "Type /exit to go back to diffdata export."
+CLOSING_LINES = frozenset(
+    {
+        CLOSING_LINE,
+        f"{CLOSING_LINE} It asks whether to export now.",
+        f"{CLOSING_LINE} The review opens by itself.",
+    }
+)
+POLL_SECONDS = 0.25
+GRACE_SECONDS = 1.0  # after the mark, so the last line is on screen before Claude closes
+CLOSE_SECONDS = 5.0  # for Claude to close itself before it's killed
 ROUNDS = 3
 NOT_A_TERMINAL = (
     "run `uv run diffdata export` yourself, in your own terminal, with Claude Code closed. "
@@ -126,9 +166,251 @@ def claude_command() -> list[str] | None:
 
 
 def start_claude(argv: list[str]) -> None:
-    """Claude Code, in this terminal and the repo folder, until the producer types /exit.
-    Only its environment gets EXPORT_ENV: this process's own stays as it was."""
-    subprocess.run(argv, cwd=REPO, check=False, env={**os.environ, EXPORT_ENV: "1"})
+    """Claude Code, in this terminal and the repo folder, until it has finished: the Stop
+    hook's mark closes it, or the producer types /exit. Only its environment gets EXPORT_ENV
+    and DONE_ENV: this process's own stays as it was."""
+    with tempfile.TemporaryDirectory(prefix=DONE_PREFIX) as folder:
+        done = Path(folder) / DONE_NAME
+        env = {**os.environ, EXPORT_ENV: "1", DONE_ENV: str(done)}
+        saved = terminal_state()
+        child = subprocess.Popen(argv, cwd=REPO, env=env)
+        try:
+            if wait_or_close(child, done):
+                restore_terminal(saved)
+        except BaseException:
+            # Ctrl+C here, as subprocess.run did: Claude doesn't outlive the export.
+            close(child)
+            restore_terminal(saved)
+            raise
+
+
+def wait_or_close(child: subprocess.Popen, done: Path) -> bool:
+    """Wait for Claude Code to end. If the Stop hook leaves its mark first, close it. Only
+    this child, the one the export started, is ever closed (must-refuse 4). Returns whether
+    it was closed here."""
+    while True:
+        try:
+            child.wait(timeout=POLL_SECONDS)
+            return False
+        except subprocess.TimeoutExpired:
+            pass
+        if done.exists():
+            time.sleep(GRACE_SECONDS)
+            if child.poll() is not None:
+                return False
+            close(child)
+            return True
+
+
+STILL_RUNNING = (
+    "Part of Claude Code may still be running in this window. If it stops responding, press "
+    "Ctrl+C or close the window, then run uv run diffdata export again."
+)
+
+
+def close(child: subprocess.Popen) -> None:
+    """End the Claude Code this started. On macOS and Linux, SIGTERM first, to it and to the
+    processes it started (found with pgrep before the signal, #162), so it can put the
+    terminal back; then SIGKILL to any still running after CLOSE_SECONDS. If any survive
+    that, one line says what to do. On Windows, which has no such signal for a console
+    program, taskkill ends it with any process it started (a claude.cmd's node, say)."""
+    if child.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            child.wait(timeout=CLOSE_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        return
+    family = descendants(child.pid)
+    child.send_signal(signal.SIGTERM)
+    for pid in family:
+        signal_pid(pid, signal.SIGTERM)
+    try:
+        child.wait(timeout=CLOSE_SECONDS)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+    deadline = time.monotonic() + CLOSE_SECONDS
+    while any(alive(pid) for pid in family) and time.monotonic() < deadline:
+        time.sleep(POLL_SECONDS)
+    for pid in family:
+        signal_pid(pid, signal.SIGKILL)
+    time.sleep(min(POLL_SECONDS, 0.5) if family else 0)
+    if any(alive(pid) for pid in family):
+        print(STILL_RUNNING)
+
+
+def descendants(pid: int, limit: int = 200) -> list[int]:
+    """The processes `pid` started, and theirs, from `pgrep -P` (macOS and Linux). Empty if
+    pgrep isn't there."""
+    found: list[int] = []
+    queue = [pid]
+    while queue and len(found) < limit:
+        try:
+            out = subprocess.run(
+                ["pgrep", "-P", str(queue.pop())],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return found
+        children = [int(x) for x in out.split() if x.isdigit() and int(x) not in found]
+        found += children
+        queue += children
+    return found
+
+
+def signal_pid(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except OSError:  # gone already, or not ours
+        pass
+
+
+def alive(pid: int) -> bool:
+    """Whether a process is still running (a zombie waiting to be reaped counts as gone)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    try:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(state) and not state.startswith("Z")
+
+
+def terminal_state():
+    """This terminal's settings before Claude Code starts, to put back if it's closed from
+    here: termios on macOS and Linux, the console modes on Windows. None if not a terminal."""
+    try:
+        if termios is not None:
+            return ("termios", termios.tcgetattr(sys.stdin.fileno()))
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel = ctypes.windll.kernel32
+            modes = []
+            for which in (-10, -11):  # standard input, standard output
+                handle = kernel.GetStdHandle(which)
+                mode = ctypes.c_uint32()
+                if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                    return None
+                modes.append((handle, mode.value))
+            return ("console", modes)
+    except TERMINAL_ERRORS:
+        return None
+    return None
+
+
+# Show the cursor, and turn off bracketed paste, focus reports and the keyboard mode a
+# full-screen program may have turned on. A terminal ignores the ones it doesn't know.
+RESET = "\x1b[?25h\x1b[?2004l\x1b[?1004l\x1b[<u"
+
+
+def restore_terminal(saved) -> None:
+    """Put the terminal back as it was before Claude Code, after it was closed from here."""
+    if saved is None:
+        return
+    try:
+        if saved[0] == "termios":
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved[1])
+        else:
+            import ctypes
+
+            for handle, mode in saved[1]:
+                ctypes.windll.kernel32.SetConsoleMode(handle, mode)
+        sys.stdout.write(RESET + "\n")
+        sys.stdout.flush()
+    except TERMINAL_ERRORS:
+        pass
+
+
+def claude_finished(payload: bytes, environ=None) -> int:
+    """The Stop hook (#161, must-refuse 4). Claude Code runs it each time Claude ends its
+    turn, in a session that ran /slack-export (its frontmatter registers it for the rest of
+    the session); it never runs while Claude waits on a permission prompt. It leaves the
+    mark only when all of these hold, and otherwise does nothing: DIFFDATA_EXPORT is set, so
+    `diffdata export` started this Claude Code; DONE_ENV names a DONE_NAME file in a folder
+    the export made; and Claude's message ends as /slack-export ends it once it's done or
+    stopped (finished_message()), never with a question. It never closes anything itself:
+    the export closes only the process it started. Always 0, so it can't stop Claude."""
+    environ = os.environ if environ is None else environ
+    if environ.get(EXPORT_ENV) != "1":
+        return 0
+    done = done_path(environ.get(DONE_ENV))
+    if done is None:
+        return 0
+    try:
+        hook = json.loads(payload)
+    except ValueError:
+        return 0
+    if not isinstance(hook, dict) or hook.get("hook_event_name") != "Stop":
+        return 0
+    message = hook.get("last_assistant_message")
+    if not isinstance(message, str):
+        return 0
+    if not finished_message(message):
+        return 0
+    try:
+        done.touch(exist_ok=True)
+    except OSError:
+        pass
+    return 0
+
+
+def finished_message(message: str) -> bool:
+    """Whether Claude's last message ends as /slack-export ends it once it's done or stopped:
+    the closing line as the last paragraph, on its own, with no question mark in the
+    paragraph above it (#162), so a question followed by the closing line leaves no mark."""
+    paragraphs: list[list[str]] = [[]]
+    for line in message.splitlines():
+        if line.strip():
+            paragraphs[-1].append(line.strip())
+        elif paragraphs[-1]:
+            paragraphs.append([])
+    paragraphs = [p for p in paragraphs if p]
+    if not paragraphs or len(paragraphs[-1]) != 1:
+        return False
+    if paragraphs[-1][0].strip("`*_ ") not in CLOSING_LINES:
+        return False
+    return len(paragraphs) == 1 or not any("?" in line for line in paragraphs[-2])
+
+
+def done_path(value) -> Path | None:
+    """DONE_ENV's file, if it's a DONE_NAME file in an existing folder the export made in
+    the temporary folder. Anything else is refused, so the hook never writes elsewhere."""
+    if not isinstance(value, str) or not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute() or path.name != DONE_NAME:
+        return None
+    folder = path.parent
+    try:
+        inside = folder.resolve().parent == Path(tempfile.gettempdir()).resolve()
+    except OSError:
+        return None
+    if not (inside and folder.name.startswith(DONE_PREFIX) and folder.is_dir()):
+        return None
+    return path
 
 
 def runs(data: Path) -> list[dict]:
@@ -211,24 +493,31 @@ def yes(ask: Ask, say: Say, question: str) -> bool:
         say("Please type y or n.")
 
 
-def slack(claude: Claude, command: list[str], test: bool, data: Path, say: Say, then: str) -> None:
+def slack(
+    claude: Claude, command: list[str], test: bool, data: Path, ask: Ask, say: Say, then: str
+) -> None:
     """One /slack-export in Claude Code. Stops unless its run was built. `then` is what comes
-    next, said once Claude has closed."""
+    next, said once Claude has closed. After a stop, it offers clean-history (#161): Claude
+    has read the channel, and its history keeps that."""
     prompt = "/slack-export test" if test else "/slack-export"
     started = slack_inbox.utc_iso(datetime.now(UTC))
     preflight(lambda _: None)  # again: config.toml may have changed while a question waited
     say(
-        f"\nClaude Code opens now and runs {prompt}. When it has finished, type /exit to come "
-        "back here.\n"
+        f"\nClaude Code opens now and runs {prompt}. When it has finished, it closes and you "
+        "come back here. If it doesn't close by itself, type /exit.\n"
         "Claude Code may ask you to sign in the first time. Use the same Claude account as your "
         "Claude app: your Slack connector is on that account."
     )
     claude([*command, prompt])  # waited for: Claude has ended when this returns (item 6)
     if not built_since(data, started, test):
         what = "The test run" if test else "The export"
-        raise Stop(
-            f"{what} didn't finish, so the export stops here. Claude's last message says why."
+        say(
+            f"\n{what} didn't finish, so the export stops here. Nothing was uploaded. Claude's "
+            "last message says why: send it to the project team as it is."
         )
+        drop_typed_ahead()
+        history.offer(ask, say, data=data)  # its own typed yes and refusals (must-refuse 5)
+        raise Stop(f"stopped. {AGAIN}")
     what = "The test run" if test else "The Slack export"
     say(f"\nBack in diffdata export. {what} is done. Next: {then}")
 
@@ -267,7 +556,7 @@ def rounds(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> No
             raise Stop(f"Stopped. {AGAIN}")
         if canvases:
             nxt = "the Google sign-in and fetch, then the review." if new_docs else "the review."
-            slack(claude, command, False, data, say, nxt)
+            slack(claude, command, False, data, ask, say, nxt)
             tried |= canvases
         if new_docs:
             got = references.google_docs_fetched(data)[0]
@@ -310,11 +599,11 @@ def steps(ask: Ask, say: Say, claude: Claude) -> int:
     if exported_since_push(data):
         say("Your export is done but not pushed yet, so this carries on from the review.")
     else:
-        slack(claude, command, True, data, say, "it asks whether to export now.")
+        slack(claude, command, True, data, ask, say, "it asks whether to export now.")
         if not yes(ask, say, "\nThe test run worked. Export now?"):
             say(f"Stopped. Nothing more was read. {AGAIN}")
             return 0
-        slack(claude, command, False, data, say, "the review, which opens here by itself.")
+        slack(claude, command, False, data, ask, say, "the review, which opens here by itself.")
     rounds(config, claude, command, ask, say)
     # 5: scrub, rebuilt first if the opt-out list changed since the build. Read again: each
     # /slack-export's start fetches the team's list too.

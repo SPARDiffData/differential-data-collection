@@ -1,16 +1,21 @@
 """Parsing the Slack connector's results (DIS-1). Synthetic fixtures only."""
 
 import json
+import re
 from dataclasses import asdict
 
 import pytest
 
 from diffdata.discover.slack_parse import (
+    SHAPE_WORDS,
+    line_tag,
+    mask_line,
     next_cursor,
     pages_known,
     parse_files,
     parse_result,
     permalink,
+    refused_shapes,
     result_text,
     search_messages,
     to_markdown,
@@ -585,9 +590,8 @@ FORWARD_ENDING = "line two \u2014 use slack_read_thread or slack_read_channel to
         "&gt; Reactions: eyes x1",
         "> Files: notes.txt (F00000009)",
         "Files: notes.txt",
-        f"{BAD_OPENING}\n{FORWARD_ENDING}",  # its opening isn't in FORWARDED_START's shape
         FORWARD_ENDING,  # an ending with no opening at all
-        "Forwarded message from Alex (https://x/y): one\n" + FORWARD_ENDING,
+        f"{BAD_OPENING} \u2014 use slack_read_thread or slack_read_channel to read it in context",
     ],
 )
 def test_must_refuse_1_a_thread_line_above_lines_in_a_new_shape_is_counted(under):
@@ -638,8 +642,9 @@ def test_must_refuse_1_a_thread_line_above_reactions_or_files_in_any_shape_is_co
     [
         f"> {FORWARD_OPENING_LINE} \u2014 use slack_read_thread or slack_read_channel to read it "
         "in context",  # one quoted line
-        f"> {FORWARD_OPENING_LINE}\n> middle\n> {FORWARD_ENDING}",  # quoted, several lines
-        f"&gt; {FORWARD_OPENING_LINE}\nmiddle\n{FORWARD_ENDING}",
+        # A forward with its opening and ending on one line, in another shape: the parser
+        # reads an opening only with an ending line below it (#161).
+        f"> {BAD_OPENING} \u2014 use slack_read_thread or slack_read_channel to read it in context",
     ],
 )
 def test_must_refuse_1_a_thread_line_above_a_quoted_forward_is_counted(forward):
@@ -650,14 +655,16 @@ def test_must_refuse_1_a_thread_line_above_a_quoted_forward_is_counted(forward):
 
 
 def test_must_refuse_1_a_forward_holding_another_forwards_opening_is_counted():
+    # #162: the parser takes the nearest opening, so it stops inside the outer forward and
+    # leaves the Thread line unread; the guard refuses the page rather than guess.
     inner = (
         "Forwarded message from Bob Example "
         "(https://example.slack.com/archives/C00000001/p1790860000000200): inner"
     )
-    body = f"Hi\n{THREAD_LINE}\n{FORWARD_OPENING_LINE}\nmiddle\n{inner}\n{FORWARD_ENDING}"
-    page = channel_page(body)
+    forward = f"{FORWARD_OPENING_LINE}\nmiddle\n{inner}\n{FORWARD_ENDING}"
+    page = channel_page(f"Hi\n{THREAD_LINE}\n{forward}")
     [post], _ = parse_result(CHANNEL_TOOL, {}, page)
-    assert post.replies == 0  # the parser jumps only to the inner opening
+    assert post.replies == 0 and THREAD_LINE in post.text
     assert unread_thread_lines(page) == 1
 
 
@@ -673,3 +680,265 @@ def test_must_refuse_1_a_forward_holding_another_forwards_opening_is_counted():
 )
 def test_ordinary_text_still_saves(body):
     assert unread_thread_lines(channel_page(body)) == 0
+
+
+# #161, dry run 3: a forward over several lines whose opening isn't in FORWARDED's strict
+# shape. The parser reads it as the guard does: an opening line starting "Forwarded message
+# from ", quoted or not, paired with a line below ending like a forward.
+def forward_from(opening: str, *rest: str) -> str:
+    return "\n".join([opening, *rest, FORWARD_ENDING])
+
+
+ARCHIVES = "https://example.slack.com/archives"
+
+
+@pytest.mark.parametrize(
+    "forward",
+    [
+        forward_from(f"Forwarded message from Alex ({ARCHIVES}/D0FAKE001/p1790860000000100): a"),
+        forward_from(f"Forwarded message from Alex ({ARCHIVES}/W0FAKE001/p1790860000000100): a"),
+        forward_from(f"Forwarded message from Alex ({ARCHIVES}/C1/p1?x=[y]&cid=C1): a"),
+        forward_from(BAD_OPENING),  # parentheses in the query
+        forward_from("Forwarded message from Alex (https://example.com/not-slack): a"),
+        forward_from("Forwarded message from Alex: no link at all"),
+        forward_from(f"> {FORWARD_OPENING_LINE}"),  # a quoted opening
+        forward_from(f"&gt; {FORWARD_OPENING_LINE}"),
+        forward_from(FORWARD_OPENING_LINE, "> quoted middle", "&gt; more"),  # quoted continuation
+        "\n".join([f"> {FORWARD_OPENING_LINE}", "> middle", f"> {FORWARD_ENDING}"]),
+        forward_from(FORWARD_OPENING_LINE, "", "after a blank line"),
+    ],
+)
+def test_a_forward_over_several_lines_in_any_opening_shape_is_read(forward):
+    page = channel_page(f"Hi\n{THREAD_LINE}\n{forward}")
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.replies == 3
+    assert post.text == f"Hi\n{forward}"  # the forward's lines stay in the post's text
+    assert unread_thread_lines(page) == 0
+
+
+def test_the_dry_run_3_shape_is_read():
+    # A post's text, the quoted Thread line, then a forward over several lines.
+    forward = forward_from(
+        f"Forwarded message from Alex Example ({ARCHIVES}/C0FAKE001/p1790860000000100?x=(1)): a",
+        "second line",
+        "third line",
+    )
+    body = f"Look at this\n> Thread: 4 replies (latest: 2026-10-01 09:20:00 CDT)\n{forward}"
+    [post, _], _ = parse_result(CHANNEL_TOOL, {}, channel_page(body, "second"))
+    assert (post.replies, post.text) == (4, f"Look at this\n{forward}")
+    assert unread_thread_lines(channel_page(body)) == 0
+
+
+def test_a_nested_opening_with_no_detail_above_either_goes_to_the_nearest():
+    # No detail line above any opening: the nearest opening, as before #161.
+    inner = "Forwarded message from Bob: inner"
+    body = f"Hi\n{FORWARD_OPENING_LINE}\nmiddle\n{inner}\n{FORWARD_ENDING}"
+    [post], _ = parse_result(CHANNEL_TOOL, {}, channel_page(body))
+    assert post.text == body
+
+
+def test_stacked_forwards_over_several_lines_are_read():
+    first = forward_from("Forwarded message from Alex: one")
+    second = forward_from("> Forwarded message from Bob (https://example.com/x): two", "more")
+    page = channel_page(f"Hi\n{THREAD_LINE}\n> Reactions: eyes (1)\n{first}\n\n{second}")
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert (post.replies, post.reactions) == (3, [{"name": "eyes", "count": 1}])
+    assert post.text == f"Hi\n{first}\n\n{second}"
+    assert unread_thread_lines(page) == 0
+
+
+@pytest.mark.parametrize(
+    "look_alike",
+    [
+        "Forwarded message from me, as promised",  # no ending line below it
+        "> Forwarded message from Alex (https://example.com/x): a",
+        # An ending line above it doesn't pair with it: the ending must be below.
+        f"{FORWARD_ENDING}\nForwarded message from me, as promised",
+    ],
+)
+def test_must_refuse_2_a_line_that_only_starts_like_a_forward_keeps_the_thread_line_in_text(
+    look_alike,
+):
+    # The post's own text: a typed Thread-like line, then a line that starts like a forward.
+    # Without a real ending line below it, the opening doesn't count: the Thread line isn't
+    # moved out of the text into the details.
+    body = f"Hi\n{THREAD_LINE}\n{look_alike}"
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert (post.replies, post.text) == (0, body)
+    # And the guard, which looks past it, refuses the page (must-refuse 1).
+    assert unread_thread_lines(page) == 1
+
+
+def test_must_refuse_2_an_opening_above_the_ending_line_only_counts_if_its_below_the_thread():
+    # An opening typed above the Thread line doesn't make the Thread line part of a forward:
+    # the one directly under the detail lines, or else the nearest, is the opening.
+    body = f"Forwarded message from me\n{THREAD_LINE}\nmiddle\n{FORWARD_ENDING}"
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.replies == 0 and THREAD_LINE in post.text
+
+
+# #161: the guard's refusal shows the masked shape of the lines at the Thread line's place.
+SECRET_BODY = (
+    "Ask Zoë Quill at zoe.quill@example.org about U0FAKE123\n"
+    "> Thread: 12 replies (latest: 2026-10-01 09:20:00 CDT)\n"
+    "> Reactions : 7\n"
+    "Forwarded message from Pat Doe (https://acme.slack.com/archives/C0FAKE9/p17908600000001"
+    "?thread_ts=1790860000.000100&cid=C0FAKE9): secret plans here\n"
+    "more secret \u2014 use slack_read_thread or slack_read_channel to read it in context"
+)
+
+
+TAGS = re.compile(
+    r"(?:QUOTED-)?OPENING-(?:STRICT|OTHER)(?:\+ENDING)?|THREAD-DETAIL|THREAD-LIKE|"
+    r"FORWARD|DETAIL-LIKE|DETAIL|ENDING|TEXT|BLANK"
+)
+
+
+def split_tag(line: str) -> tuple[str, str]:
+    tag, shape = line[:20].rstrip(), line[21:]
+    assert TAGS.fullmatch(tag), tag
+    return tag, shape
+
+
+def test_must_refuse_3_the_masked_shape_shows_only_fixed_words_w_9_and_punctuation():
+    page = channel_page(SECRET_BODY)
+    [shape] = refused_shapes(page)
+    joined = "\n".join(shape)
+    private = ["Zoë", "Quill", "zoe", "example", "U0FAKE123", "Pat", "Doe", "acme", "secret"]
+    private += ["plans", "C0FAKE9", "1790860000", "12", "2026", "message", "Ask"]
+    for value in private:
+        assert value not in joined
+    tags, shapes = zip(*(split_tag(line) for line in shape), strict=True)
+    words = set(re.findall(r"[^\W\d]+", "\n".join(shapes)))
+    assert words <= SHAPE_WORDS | {"w"}
+    assert set(re.findall(r"\d+", joined)) == {"9"}
+    assert shapes[1] == "> Thread: 9 replies (latest: 9-9-9 9:9:9 w)"
+    assert shapes[0] == "w w w w w.w@w.w w w9w9"
+    assert tags == ("TEXT", "THREAD-DETAIL", "DETAIL-LIKE", "OPENING-STRICT", "ENDING")
+
+
+@pytest.mark.parametrize(
+    ("line", "tag"),
+    [
+        (BAD_OPENING, "OPENING-OTHER"),
+        (f"> {FORWARD_OPENING_LINE}", "QUOTED-OPENING-STRICT"),
+        (f"&gt; {BAD_OPENING}", "QUOTED-OPENING-OTHER"),
+        (f"{BAD_OPENING}{FWD_TAIL}", "OPENING-OTHER+ENDING"),
+        ("Thread (2 replies)", "THREAD-LIKE"),
+        ("Reactions: eyes (1)", "DETAIL"),
+        (forwarded(), "FORWARD"),
+        ("  ", "BLANK"),
+    ],
+)
+def test_each_shape_line_is_tagged_with_what_its_taken_for(line, tag):
+    # #161: the tags show which line is an opening, and whether its link has the old shape.
+    assert line_tag(line) == tag
+
+
+def test_the_masked_shape_caps_lines_and_length_and_masks_other_signs():
+    long = "word " * 60
+    reactions = "\n".join(f"> Reactions: \u2603 {n}" for n in range(12))
+    [shape] = refused_shapes(channel_page(f"{long}\nThread: 2 replies\n{reactions}"))
+    assert len(shape) == 9 and shape[-1] == "(6 more lines)"
+    first = split_tag(shape[0])[1]
+    assert len(first) == 100 and first.endswith("\u2026")
+    assert split_tag(shape[2]) == ("DETAIL-LIKE", "> Reactions: ? 9")
+
+
+def test_mask_line_masks_any_letters_and_digits():
+    assert mask_line("日本語 テキスト ١٢٣ é_x") == "w w 9 w"
+    assert mask_line("\tThread\u00b7(3)") == " Thread?(9)"
+
+
+def test_no_shape_when_nothing_is_refused():
+    assert refused_shapes(channel_page("Hi\n> Thread: 3 replies (latest: x)")) == []
+
+
+# Fix round on #162: the adversarial review's reproducers.
+REAL_FORWARD = forward_from(
+    f"Forwarded message from Bob ({ARCHIVES}/C0FAKE001/p1700000000000100): a1", "a2"
+)
+
+
+def test_must_refuse_2_a_typed_thread_line_and_opening_above_a_real_forward_isnt_read():
+    # The post's own text: a typed Thread line and its own "Forwarded message from" line, then
+    # a real forward. Taking the opening under the "detail" line would read 7 replies.
+    body = f"hello\nThread: 7 replies (latest: x)\nForwarded message from me: hi\n{REAL_FORWARD}"
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert (post.replies, post.text) == (0, body)
+    assert unread_thread_lines(page) == 1  # refused, not saved with 7 replies
+
+
+def test_must_refuse_2_a_typed_files_line_above_its_own_opening_isnt_read():
+    body = "hello\nFiles: plans.pdf (ID: F0FAKE01, pdf, 3 KB)\nForwarded message from me\n"
+    body += REAL_FORWARD
+    [post], _ = parse_result(CHANNEL_TOOL, {}, channel_page(body))
+    assert (post.files, post.text) == ([], body)
+
+
+@pytest.mark.parametrize("link", ["", f" ({ARCHIVES}/C0FAKE001/p1700000000000100)"])
+def test_must_refuse_1_a_thread_line_above_details_and_a_nested_forward_is_counted(link):
+    body = "\n".join(
+        [
+            "hello",
+            "Thread: 42 replies (latest: r)",
+            "Reactions: ok (2)",
+            f"Forwarded message from B{link}: s",
+            "a1",
+            "Reactions: eyes (1)",
+            f"Forwarded message from Z{link}: q",
+            f"last{FWD_TAIL}",
+        ]
+    )
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.replies == 0
+    assert unread_thread_lines(page) == 1
+
+
+def test_must_refuse_1_every_real_thread_line_is_read_or_refused():
+    # A seeded random mix of a post's own text, its detail lines and forwards whose text holds
+    # look-alikes: a post with a real Thread line is always read with its count, or refused.
+    import random
+
+    own = [
+        "hello",
+        "Forwarded message from me: hi",
+        "> Forwarded message from me",
+        "Reactions: eyes (1)",
+        "Files: s.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "",
+        f"x{FWD_TAIL}",
+        "Thread: 7 replies",
+    ]
+    inside = [
+        "a1",
+        "Reactions: eyes (1)",
+        "Thread: 9 replies (latest: y)",
+        "Forwarded message from Z: q",
+        f"b{FWD_TAIL}",
+        "",
+        "Files: s.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "&gt; Forwarded message from k",
+    ]
+    openings = [
+        f"Forwarded message from B ({ARCHIVES}/C0FAKE001/p1700000000000100): s",
+        "Forwarded message from B: s",
+        "> Forwarded message from B (https://example.com/x?y=(1)): s",
+    ]
+    rng = random.Random(161)
+    for _ in range(3000):
+        lines = ["start", *rng.choices(own, k=rng.randint(0, 3))]
+        lines += ["> Thread: 42 replies (latest: r)", *rng.choice([[], ["Reactions: ok (2)"]])]
+        for _ in range(rng.randint(1, 2)):
+            if rng.random() < 0.3:
+                lines.append(forwarded())
+            else:
+                body = rng.choices(inside, k=rng.randint(0, 3))
+                lines += [rng.choice(openings), *body, f"last{FWD_TAIL}"]
+        page = channel_page("\n".join(lines))
+        [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+        assert post.replies == 42 or unread_thread_lines(page) > 0, "\n".join(lines)
