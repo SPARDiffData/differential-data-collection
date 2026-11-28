@@ -654,6 +654,16 @@ def filled(text: str, team: Team, link: str | None) -> str:
     return text.replace(CODE_FIELD, team.name).replace(LINK_FIELD, link or LINK_FIELD)
 
 
+# In the FOR YOU block when add-team had no --google-client (#165). The team file can't be
+# replaced, so the client goes to the producer as a file of its own.
+NO_CLIENT_WARNING = [
+    "  No --google-client given: this team file has no Google client, so the producer's export "
+    "can't fetch Google Docs. It goes on without them. To add one, send the producer the Cloud "
+    "project's Desktop app client file privately, to save as google-client.json in the "
+    ".diffdata folder in their home folder. Their next export fetches the docs.",
+]
+
+
 def next_steps(team: Team, path: Path, link: str | None) -> list[str]:
     """What add-team prints after the team file, in two labelled blocks (#156): what the
     project team does (day 7, #150 items 3 and 4), then what to send the producer (the notice
@@ -668,6 +678,7 @@ def next_steps(team: Team, path: Path, link: str | None) -> list[str]:
         f"       uv run diffdata admin optouts {team.name} --bucket {team.bucket}",
         "  Then tell the producer they can run the export. Don't send them the IDs: the export "
         "fetches the list itself.",
+        *([] if team.google_client is not None else NO_CLIENT_WARNING),
         "",
         "SEND TO THE PRODUCER, privately (never in a repo, Issue, PR or channel)",
         f"  1. The team file: {path}",

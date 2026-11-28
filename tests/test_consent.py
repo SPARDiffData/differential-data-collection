@@ -222,6 +222,29 @@ def test_each_answer_records_the_right_decisions(config, export, terminal, typed
     assert {row["at"] for row in rows} == {"2026-10-08T13:00:00Z"}
 
 
+HAND_RUN = "uv run diffdata collect google-docs sign-in"
+
+
+def test_by_hand_the_review_says_the_steps_to_run_next(config, export, terminal):
+    export()
+    code, screen = answer(config, "all\n")
+    assert code == 0 and HAND_RUN in screen and "The next /slack-export reads" in screen
+
+
+def test_under_the_export_the_review_leaves_out_the_hand_run_steps(config, export, terminal):
+    # #165: the export runs those steps itself, and says what comes next.
+    export()
+    screen = io.StringIO()
+    code = review.run_review(
+        config, Typed("all\n"), screen, now=T0 + timedelta(hours=1), under_export=True
+    )
+    assert code == 0
+    assert "Recorded: 6 approved, 0 skipped." in screen.getvalue()
+    assert HAND_RUN not in screen.getvalue()
+    assert "The next /slack-export reads" not in screen.getvalue()
+    assert set(decisions(config).values()) == {"approved"}  # recorded as by hand
+
+
 def test_the_approvals_file_holds_keys_decisions_times_and_answers_only(config, export, terminal):
     # Must refuse 14: no titles, names or link text in the approvals file.
     export()

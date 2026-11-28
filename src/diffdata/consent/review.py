@@ -303,8 +303,16 @@ def refuse(message: str) -> int:
     return 1
 
 
-def run_review(config: Config, stdin=None, stdout=None, now: datetime | None = None) -> int:
-    """Show the sources waiting for review, then record the answer. Returns the exit code."""
+def run_review(
+    config: Config,
+    stdin=None,
+    stdout=None,
+    now: datetime | None = None,
+    under_export: bool = False,
+) -> int:
+    """Show the sources waiting for review, then record the answer. Returns the exit code.
+    Under `diffdata export` (under_export), it leaves out the steps to run by hand, which the
+    export runs itself (#165). It changes nothing else."""
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
     if not in_terminal(stdin, stdout):
         return refuse(NOT_A_TERMINAL.format(step="review"))
@@ -345,7 +353,7 @@ def run_review(config: Config, stdin=None, stdout=None, now: datetime | None = N
         return refuse(str(e))
     approved = len(items) - len(skipped)
     show(stdout, f"Recorded: {approved} approved, {len(skipped)} skipped.")
-    if approved:
+    if approved and not under_export:
         show(
             stdout,
             "The next /slack-export reads the approved canvases. To fetch the approved Google "

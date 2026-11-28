@@ -7,7 +7,11 @@ It runs in the producer's own terminal, in this order:
   3  starts the consent review (consent/review.py) by itself
   4  more rounds by themselves: `/slack-export` again for newly approved canvases, and the
      Google sign-in and fetch for the docs listed or approved, each followed by the review.
-     It stops when nothing new waits, after 3 rounds, or when the producer types stop
+     It stops when nothing new waits, after 3 rounds, or when the producer types stop, and
+     goes on to the scrub with what's collected and approved so far (#165). Without a Google
+     client in ~/.diffdata/, or when the sign-in or fetch fails, the docs aren't fetched on
+     this export: it says so, counts them as not fetched, and goes on. A doc with no fetch
+     saved has no clean copy, so the scrub and the push never see it
   5  rebuilds if the opt-out list changed since the build, then scrubs
   6  asks for a typed `push` once the producer has read the copies, and pushes this scrub only
   7  runs clean-history, after the Claude Code it started has ended
@@ -120,6 +124,15 @@ CLOSE_SECONDS = 5.0  # for Claude to close itself before it's killed
 MESSAGE_LIMIT = 20_000
 LAST_MESSAGE = "Claude's last message:"
 ROUNDS = 3
+NO_GOOGLE_CLIENT = (
+    "The Google Docs listed or approved can't be fetched on this export, because your team "
+    "file has no Google client. Ask the project team for one. The export goes on without them, "
+    "and they're fetched on a later export once the client is in place."
+)
+GOOGLE_FAILED = (
+    "The Google sign-in or fetch didn't work, so the export goes on without the docs it "
+    "didn't fetch. They're fetched on a later export."
+)
 NOT_A_TERMINAL = (
     "run `uv run diffdata export` yourself, in your own terminal, with Claude Code closed. "
     "It asks for your answers along the way, so only a person typing may run it."
@@ -599,53 +612,111 @@ def slack(
 
 
 def ask_review(config, ask: Ask, say: Say) -> None:
-    """The review, as `diffdata consent review` runs it, with its own terminal check."""
+    """The review, as `diffdata consent review` runs it, with its own terminal check. Under
+    the export it leaves out the hand-run steps: the export says what comes next (#165)."""
     drop_typed_ahead()
-    while review.run_review(config) != 0:
+    while review.run_review(config, under_export=True) != 0:
         if not yes(ask, say, "The review didn't record anything. Try it again?"):
             raise Stop(f"Stopped. {AGAIN}")
 
 
+def google_client_missing() -> str | None:
+    """What to say when the Google sign-in can't start: no client file in
+    ~/.diffdata/, or that folder can't hold a sign-in. None when the client file is there.
+    Only looks: nothing is read from the client file here."""
+    try:
+        home = google_signin.signin_home()
+    except google_signin.SignInError as e:  # its message never holds the token
+        return f"{e}\n{GOOGLE_FAILED}"
+    if not (home / google_signin.CLIENT_FILE).is_file():
+        return NO_GOOGLE_CLIENT
+    return None
+
+
+def fetch_google(config, docs: set[str], new_docs: set[str], say: Say) -> None:
+    """The Google sign-in, when a doc hasn't been fetched before, and the fetch. A sign-in or
+    fetch that fails is said, and the export goes on (#165): only a doc that was fetched is
+    saved, so only it reaches the scrub."""
+    data = config.data_dir
+    sign_in = "Google's sign-in opens in your browser: pick the docs to share."
+    try:
+        got = references.google_docs_fetched(data)[0]
+        if any(f"google:{doc}" not in got for doc in new_docs):
+            say(sign_in)
+            say(google_signin.sign_in(listed=sorted(docs)))
+        try:
+            say(google_fetch.collect(config))
+        except google_signin.SignInError:  # the saved sign-in is gone or ran out: once more
+            say(sign_in)
+            say(google_signin.sign_in(listed=sorted(docs)))
+            say(google_fetch.collect(config))
+    except google_signin.SignInError as e:  # its message never holds the token
+        say(f"{e}\n{GOOGLE_FAILED}")
+    except (google_fetch.FetchError, OSError) as e:
+        # Its message could hold a path, and so a doc's ID, so only its type is shown.
+        say(f"The Google step stopped on {type(e).__name__}.\n{GOOGLE_FAILED}")
+
+
+def not_fetched(data: Path, docs: set[str]) -> set[str]:
+    """Those of these docs with no saved fetch that holds the doc: read from the files."""
+    got = references.google_docs_fetched(data)[0]
+    return {doc for doc in docs if f"google:{doc}" not in got}
+
+
 def rounds(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> None:
-    """Steps 3 and 4: the review, then what it approved, up to ROUNDS times."""
+    """Steps 3 and 4: the review, then what it approved, up to ROUNDS times. `stop` ends the
+    rounds, not the export: the scrub comes next, with what's collected and approved so far.
+    Then it says how many Google Docs weren't fetched on this export (#165)."""
+    passed = collect_rounds(config, claude, command, ask, say)
+    if count := len(not_fetched(config.data_dir, passed)):
+        say(
+            f"Not fetched on this export: {count} Google Doc(s). A doc never fetched isn't "
+            "scrubbed or pushed. They're fetched on a later export."
+        )
+
+
+def collect_rounds(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> set[str]:
+    """The rounds. Returns the docs this export passed over: no Google client, a sign-in or
+    fetch that failed, or a stop or the last round before their fetch. None of them is
+    counted as fetched."""
     data = config.data_dir
     tried: set[str] = set()
-    fetched: set[str] | None = None
+    fetched: set[str] = set()
+    passed: set[str] = set()
     for number in range(ROUNDS + 1):
         say("\nThe review:")
         ask_review(config, ask, say)
         canvases = set(approvals.approved_canvases(config) or ())
         canvases -= references.canvases_read(data) | tried
         docs = {doc for doc, _ in google_fetch.to_fetch(config)[0]}
-        new_docs = docs - (fetched or set())
+        new_docs = docs - fetched - passed
+        if new_docs and (why := google_client_missing()) is not None:
+            say(why)
+            passed |= new_docs
+            new_docs = set()
         if not canvases and not new_docs:
-            return
+            return passed
         if number == ROUNDS:
             say(f"That's {ROUNDS} rounds. Anything still waiting is collected on the next export.")
-            return
+            return passed | new_docs
         answer = fresh(
             ask,
             f"Next: collect {len(canvases)} approved canvas(es) and {len(new_docs)} Google "
             "Doc(s), then review again. Press Enter to go on, or type stop: ",
         )
         if answer == "stop":
-            raise Stop(f"Stopped. {AGAIN}")
+            say("No more rounds. Next: the scrub, with what's collected and approved so far.")
+            return passed | new_docs
         if canvases:
             nxt = "the Google sign-in and fetch, then the review." if new_docs else "the review."
             slack(claude, command, False, data, ask, say, nxt)
             tried |= canvases
         if new_docs:
-            got = references.google_docs_fetched(data)[0]
-            if any(f"google:{doc}" not in got for doc in new_docs):
-                say("Google's sign-in opens in your browser: pick the docs to share.")
-                say(google_signin.sign_in(listed=sorted(docs)))
-            try:
-                say(google_fetch.collect(config))
-            except google_signin.SignInError:  # the saved sign-in is gone or ran out: once more
-                say("Google's sign-in opens in your browser: pick the docs to share.")
-                say(google_signin.sign_in(listed=sorted(docs)))
-                say(google_fetch.collect(config))
-            fetched = docs
+            fetch_google(config, docs, new_docs, say)
+            left = not_fetched(data, new_docs)
+            passed |= left
+            fetched |= docs - left
+    return passed
 
 
 def preflight(say: Say):
