@@ -327,7 +327,7 @@ def state_items(settings: Path | None = None) -> list[Item]:
                     "config.toml",
                     False,
                     f"{settings} doesn't pass its checks: an unexpected {type(e).__name__}. "
-                    "Run `uv run diffdata setup` to fix it.",
+                    "Run `uv run diffdata settings` and answer y to fix it.",
                 )
             )
         else:
@@ -408,9 +408,9 @@ def notice_items(config: Config) -> list[Item]:
                     "Notice",
                     False,
                     f"Channel {number} in slack_channels ({shown}) has no notice link, so "
-                    "/slack-export stops at it. Run `uv run diffdata setup`, answer y to Change "
-                    "it, and paste the pinned notice's link, or type none if everyone in it "
-                    "agreed directly."
+                    "/slack-export stops at it. Run `uv run diffdata settings`, answer y to "
+                    "Change something, and paste the pinned notice's link, or type none if "
+                    "everyone in it agreed directly."
                     + (
                         " (An entry keyed by a channel's ID may be this one's: if it is, it's "
                         "fine.)"

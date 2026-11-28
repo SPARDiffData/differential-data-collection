@@ -110,21 +110,16 @@ def enters(channels: str) -> list[str]:
 
 
 def quick_answers(channels: str = f"example-channel, {LINK}") -> list[str]:
-    """Answers for a first setup with a team file (revision 5): the channels, the workspace
-    if no channel is a link, Enter at each notice, y on the summary screen. The team
-    file is then deleted with no question (#159)."""
+    """Answers for a first setup with a team file (#163): the channels, Enter at each notice,
+    then the workspace if no link gave it. Nothing else is asked, and the team file is then
+    deleted with no question (#159)."""
     space = [] if "/archives/" in channels else ["example.slack.com"]
-    return [channels, *space, *enters(channels), "y"]
-
-
-# A first setup's answers before c on the summary screen: valid channels, Enter at both
-# notices, then c.
-TO_STEPS = [f"example-channel, {LINK}", "", "", "c"]
+    return [channels, *enters(channels), *space]
 
 
 def fresh_answers(channels: str = f"example-channel, {LINK}") -> list[str]:
-    """Answers for a first setup with a team file, one question at a time (after c on the
-    summary screen, which `run` answers first): use the team values, the data folder, the
+    """Answers for `diffdata settings`' change (#163), one question at a time, after a short
+    first setup (which `run` answers first): use the team values, the data folder, the
     channels, the workspace, Enter at each notice, the handle, write."""
     return ["y", "", channels, "example.slack.com", *enters(channels), "", "y"]
 
@@ -133,16 +128,27 @@ def run(
     home, *answers, team="default", picker=no_picker, choose=None, steps=None, not_approved=None
 ) -> tuple[int, Script]:
     """Run setup with these answers. On a first setup with a team file given, `steps` (the
-    default) answers the summary screen with c first, so `answers` go through each question
-    in turn, as fresh_answers() does. steps=False runs the short first setup as it is."""
+    default) runs the short first setup with quick_answers() first, then `diffdata settings`'
+    change, so `answers` go through each question in turn, as fresh_answers() does.
+    steps=False runs the short first setup only."""
     if team == "default":
         team = team_file(home)
     if steps is None:
         steps = team is not None and not settings(home).exists()
-    if steps:
-        answers = (*TO_STEPS, *answers)
     script = Script(*answers, not_approved=not_approved or ("n",) * 3)
-    code = setup.setup(team_file=team, prompter=script, picker=picker, choose=choose or fixed())
+    choose = choose or fixed()
+    if steps:
+        script.answers[:0] = quick_answers()
+        assert setup.setup(team_file=team, prompter=script, picker=no_picker, choose=choose) == 0
+        return setup.change(prompter=script, picker=picker, choose=choose), script
+    code = setup.setup(team_file=team, prompter=script, picker=picker, choose=choose)
+    return code, script
+
+
+def change(home, *answers, picker=no_picker, choose=None, not_approved=None) -> tuple[int, Script]:
+    """`diffdata settings`' change (#163), on the config.toml in place, with these answers."""
+    script = Script(*answers, not_approved=not_approved or ("n",) * 3)
+    code = setup.change(prompter=script, picker=picker, choose=choose or fixed())
     return code, script
 
 
@@ -183,9 +189,9 @@ project = "example-project"
 send_not_approved = "yes"
 """
 
-# A re-run with no team file: change it; use the old team values; keep the data folder; new
+# `diffdata settings`' change (#163): use the old team values; keep the data folder; new
 # channels; keep the workspace; Enter at the notice; keep the handle; write.
-CHANGE = ["y", "y", "", "new-channel", "", "", "", "y"]
+CHANGE = ["y", "", "new-channel", "", "", "", "y"]
 
 
 def existing(home: Path) -> Path:
@@ -238,12 +244,12 @@ def test_the_handle_is_called_a_pseudonym_when_it_is_offered(home):
 
 
 def test_a_no_at_the_last_question_writes_nothing(home):
-    answers = fresh_answers()
-    answers[7] = "n"  # Write this?
-    code, script = run(home, *answers[:8])
+    path = existing(home)
+    before = path.read_bytes()
+    code, script = change(home, *CHANGE[:-1], "n")  # Write this? no
     assert code == 0
-    assert not settings(home).parent.exists()
-    assert not (home / "diffdata-data").exists()
+    assert path.read_bytes() == before
+    assert not (path.parent / setup.BACKUP_NAME).exists()
     assert setup.NOTHING_WRITTEN in script.text
 
 
@@ -294,10 +300,10 @@ def test_must_refuse_2_an_existing_config_is_kept_without_a_yes(home):
 def test_must_refuse_2_a_team_file_isnt_used_without_changing_the_config(home):
     path = existing(home)
     before = path.read_bytes()
-    code, script = run(home, "n", "n")  # Change it? no; put the key in place anyway? no
+    code, script = run(home, "n")  # put the key in place anyway? no
     assert code == 0
     assert path.read_bytes() == before
-    assert "answer y to Change it" in script.text
+    assert "uv run diffdata settings" in script.text
     assert not (home / ".diffdata" / "store-key.json").exists()
 
 
@@ -305,7 +311,7 @@ def test_must_refuse_2_and_3_a_change_keeps_a_backup_and_every_other_setting(hom
     path = existing(home)
     before = path.read_bytes()
     old = tomllib.loads(before.decode("utf-8"))
-    code, _ = run(home, *CHANGE, team=None, not_approved=("y",))  # the old "yes", typed again
+    code, _ = change(home, *CHANGE, not_approved=("y",))  # the old "yes", typed again
     assert code == 0
     assert (path.parent / setup.BACKUP_NAME).read_bytes() == before
     new = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -317,7 +323,7 @@ def test_must_refuse_2_and_3_a_change_keeps_a_backup_and_every_other_setting(hom
 
 def test_a_rerun_says_typed_channels_replace_the_list(home):
     existing(home)
-    _, script = run(home, *CHANGE, team=None)
+    _, script = change(home, *CHANGE)
     assert "what you type replaces this list" in script.text
 
 
@@ -326,13 +332,13 @@ def test_must_refuse_2_an_old_backup_is_replaced_only_on_a_second_yes(home):
     backup = path.parent / setup.BACKUP_NAME
     backup.write_text("older backup\n", encoding="utf-8")
     before = path.read_bytes()
-    code, script = run(home, *CHANGE, "n", team=None)
+    code, script = change(home, *CHANGE, "n")
     assert code == 1
     assert path.read_bytes() == before
     assert backup.read_text(encoding="utf-8") == "older backup\n"
     assert setup.NOTHING_WRITTEN in script.text
 
-    code, _ = run(home, *CHANGE, "y", team=None)
+    code, _ = change(home, *CHANGE, "y")
     assert code == 0
     assert backup.read_bytes() == before
 
@@ -344,7 +350,7 @@ def test_the_backup_is_private_and_replaces_the_old_one_in_one_step(home):
     backup.write_text("older backup\n", encoding="utf-8")
     os.chmod(backup, 0o644)
     before = path.read_bytes()
-    run(home, *CHANGE, "y", team=None)
+    change(home, *CHANGE, "y")
     assert backup.read_bytes() == before
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     assert not list(path.parent.glob(".config-bak-*"))
@@ -358,7 +364,7 @@ def test_a_backup_that_is_a_link_is_refused_and_its_target_kept(home):
     (path.parent / setup.BACKUP_NAME).symlink_to(target)
     before = path.read_bytes()
     with pytest.raises(SetupError, match="is a link or a folder"):
-        run(home, *CHANGE, team=None)
+        change(home, *CHANGE)
     assert target.read_text(encoding="utf-8") == "keep me\n"
     assert path.read_bytes() == before
 
@@ -371,7 +377,7 @@ def test_a_config_that_is_a_link_is_never_written_through(home):
     settings(home).symlink_to(real)
     before = real.read_bytes()
     with pytest.raises(SetupError, match="is a link"):
-        run(home, *CHANGE, team=None)
+        change(home, *CHANGE)
     assert real.read_bytes() == before
     assert settings(home).is_symlink()
 
@@ -390,7 +396,7 @@ def test_must_refuse_3_a_setting_setup_cant_write_again_stops_it(home):
     path.write_text(path.read_text(encoding="utf-8") + "[extra]\nwhen = 1979-05-27\n")
     before = path.read_bytes()
     with pytest.raises(SetupError, match="can't keep when under"):
-        run(home, *CHANGE, team=None)
+        change(home, *CHANGE)
     assert path.read_bytes() == before
 
 
@@ -412,7 +418,7 @@ def test_must_refuse_4_a_config_the_tool_would_refuse_is_never_written(home):
     path.write_text(path.read_text(encoding="utf-8").replace("folders = []", "slack_optout = []"))
     before = path.read_bytes()
     with pytest.raises(SetupError, match="don't pass diffdata's checks"):
-        run(home, *CHANGE, team=None)
+        change(home, *CHANGE)
     assert path.read_bytes() == before
     assert sorted(p.name for p in path.parent.iterdir()) == ["config.toml", "config.toml.bak"]
 
@@ -426,7 +432,7 @@ def test_must_refuse_5_ctrl_c_while_writing_leaves_the_old_file(home, monkeypatc
 
     monkeypatch.setattr(setup.os, "replace", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        run(home, *CHANGE, team=None)
+        change(home, *CHANGE)
     assert path.read_bytes() == before
     assert not list(path.parent.glob(".config-*"))
 
@@ -448,7 +454,6 @@ def test_an_os_error_after_the_write_says_the_config_was_written(home, monkeypat
 @pytest.mark.parametrize(
     "bad",
     [
-        "",  # none
         "a" * 81,  # too long
         "example/channel",
         "example.channel",
@@ -642,9 +647,9 @@ def test_must_refuse_9_and_18_nothing_from_the_key_or_client_file_is_shown(home,
 def test_must_refuse_10_a_key_others_can_read_changes_only_on_a_typed_yes(home):
     existing(home)
     key = write_key(home, mode=0o644)
-    run(home, "n", "", "n", team=None)  # Change it? no; chmod? Enter asks again, then no
+    run(home, "", "n", team=None)  # chmod? Enter asks again, then no
     assert stat.S_IMODE(key.stat().st_mode) == 0o644
-    run(home, "n", "y", team=None)
+    run(home, "y", team=None)
     assert stat.S_IMODE(key.stat().st_mode) == 0o600
 
 
@@ -652,16 +657,13 @@ def test_must_refuse_18_a_different_key_is_replaced_only_on_a_typed_yes(home):
     other = {**KEY, "client_email": "other@example-project.iam.gserviceaccount.com"}
     key = write_key(home, data=other)
     before = key.read_bytes()
-    answers = fresh_answers()
-    answers += ["n"]  # replace the key? no: so the team file is kept
-    _, script = run(home, *answers)
+    # replace the key? no: so the team file is kept
+    _, script = run(home, *quick_answers(), "n", steps=False)
     assert key.read_bytes() == before
     assert "Kept the team file" in script.text
 
     settings(home).unlink()
-    answers = fresh_answers()
-    answers += ["y"]
-    run(home, *answers)
+    run(home, *quick_answers(), "y", steps=False)
     assert setup.push.read_key(key) == KEY
 
 
@@ -839,7 +841,7 @@ def test_with_no_change_a_team_file_for_another_folder_is_kept(home):
     # #160 review: setup says to run it again with this file, so it must still be there.
     existing(home)
     path = team_file(home, folder="team-b")
-    code, script = run(home, "n", "y", team=path)  # Change it? no; put in place anyway? yes
+    code, script = run(home, "y", team=path)  # put in place anyway? yes
     assert code == 0 and path.exists()
     assert "push will fail" in script.text and "Kept the team file" in script.text
     assert "Deleted the team file" not in script.text
@@ -847,10 +849,12 @@ def test_with_no_change_a_team_file_for_another_folder_is_kept(home):
 
 def test_setups_last_lines_are_the_export(home):
     _, script = first(home, "none", "none")
-    end = script.shown[script.shown.index(setup.NEXT_STEP) :]
-    assert end[0] == "Setup is done. After day 7, when the project team tells you, run:"
-    assert end[1].startswith(("  cd ", "  Set-Location -LiteralPath ")), end[1]
-    assert end[2] == "  uv run diffdata export"
+    end = script.shown[script.shown.index(setup.DONE) :]
+    assert end[0] == "Setup is done. To see or change your settings: uv run diffdata settings"
+    assert end[1] == "After day 7, when the project team tells you, run:"
+    assert end[2].startswith(("  cd ", "  Set-Location -LiteralPath ")), end[2]
+    assert end[3] == "  uv run diffdata export"
+    assert len(end) == 4
     assert "/slack-export" not in "\n".join(end)
 
 
@@ -948,7 +952,7 @@ def test_must_refuse_13_a_long_project_name_still_gives_a_handle_push_takes():
 
 def test_must_refuse_14_a_saved_handle_stays_the_default(home):
     existing(home)
-    run(home, *CHANGE, team=None)
+    change(home, *CHANGE)
     assert tomllib.loads(settings(home).read_text())["store"]["producer"] == "saved-handle-1"
 
 
@@ -971,7 +975,7 @@ def test_must_refuse_15_a_team_file_lying_around_is_never_read(home):
 
 def test_must_refuse_15_a_rerun_offers_the_values_setup_wrote_before(home):
     existing(home)
-    _, script = run(home, *CHANGE, team=None)
+    _, script = change(home, *CHANGE)
     assert "Your config.toml has these team values:" in script.text
 
 
@@ -1000,36 +1004,50 @@ def asked(script: Script, start: str) -> int:
     return sum(line.startswith(start) for line in script.shown)
 
 
-def test_a_short_first_setup_takes_three_answers(home):
-    code, script = run(home, *quick_answers(), steps=False)
+def test_a_short_first_setup_asks_only_for_the_channels(home):
+    # #163: the channel answer is the opt-in; with a notice link pasted for each channel,
+    # nothing else is asked, and everything else is the default.
+    notice = f"{LINK}/p1790900000000000"
+    code, script = run(home, notice, steps=False)
     assert code == 0
-    assert script.answers == []  # channels, y on the screen, keep the team file: nothing more
+    assert script.answers == []
+    assert [line for line in script.shown if line.endswith(": ")] == ["Channels: "]
     raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
-    assert raw["sources"]["slack_channels"] == ["example-channel", "C00000002"]
+    assert raw["sources"]["slack_channels"] == ["C00000002"]
+    assert raw["sources"]["slack_notices"] == {"C00000002": notice}
     assert raw["sources"]["slack_workspace_url"] == "https://example.slack.com"
     assert raw["local"]["data_dir"] == setup.DEFAULT_DATA_DIR
     assert {k: raw["store"][k] for k in VALUES} == VALUES
     assert raw["store"]["producer"] == "example-project-kkkk"
-    assert raw["store"]["send_not_approved"] == "no"
+    assert raw["store"]["send_not_approved"] == "yes"
     assert (home / "diffdata-data").is_dir()
     assert (home / ".diffdata" / "store-key.json").exists()
-    for question in ("Use these?", "Workspace", "Producer handle"):
+    for question in ("Use these?", "Workspace", "Producer handle", "Write this", "Notice link"):
         assert asked(script, question) == 0
+    assert asked(script, setup.NOT_APPROVED_QUESTION) == 0
     assert "Press Enter to use it" not in script.text  # the data folder question
 
 
-def test_must_refuse_19_the_screen_shows_every_chosen_value_before_the_yes(home):
+def test_must_refuse_19_every_chosen_value_is_shown_before_it_is_written(home, monkeypatch):
     path = team_file(home)
-    _, script = run(home, *quick_answers(), team=path, steps=False)
-    question = next(i for i, line in enumerate(script.shown) if line.startswith("Write this?"))
-    before = "\n".join(script.shown[:question])
+    shown_before = []
+    real = setup.write_config
+    monkeypatch.setattr(
+        setup,
+        "write_config",
+        lambda *a: shown_before.append("\n".join(script.shown)) or real(*a),
+    )
+    script = Script(*quick_answers())
+    setup.setup(team_file=path, prompter=script, picker=no_picker, choose=fixed())
+    [before] = shown_before
     for shown in (
+        f"Setup writes this to {settings(home)}:",
         "example-channel, C00000002 (a channel ID)",
         "https://example.slack.com",
         str(home / "diffdata-data"),
         "bucket example-bucket, folder team-a (the project code), project example-project",
         f"from the team file {path}",
-        "Not approved:     no, push sends none",
+        "Not approved:     yes, to the part never given to consumers",
         "example-project-kkkk (a pseudonym)",
         PSEUDONYM,
     ):
@@ -1037,57 +1055,103 @@ def test_must_refuse_19_the_screen_shows_every_chosen_value_before_the_yes(home)
     assert no_marker(script.text)
 
 
-def test_must_refuse_16_n_on_the_screen_writes_nothing(home):
+def test_setup_writes_without_a_summary_question(home):
+    code, script = run(home, *quick_answers(), steps=False)
+    assert code == 0 and settings(home).exists()
+    assert asked(script, "Write this") == 0
+    assert setup.DONE in script.shown
+
+
+def test_must_refuse_28_an_empty_channel_answer_writes_nothing(home):
     path = team_file(home)
-    code, script = run(home, f"example-channel, {LINK}", "", "", "n", team=path, steps=False)
+    for empty in ("", "   "):
+        code, script = run(home, empty, team=path, steps=False)
+        assert code == 0
+        assert script.answers == []
+        assert setup.NO_CHANNEL in script.shown
+        assert not settings(home).parent.exists()
+        assert not (home / "diffdata-data").exists()
+        assert path.exists()  # the team file stays, for the next run
+
+
+def test_must_refuse_28_only_channels_typed_or_pasted_are_written(home):
+    # Nothing but the channel answer gives channels: not the team file, not a default.
+    code, _ = run(home, "example-channel", "", "example.slack.com", steps=False)
     assert code == 0
-    assert setup.NOTHING_WRITTEN in script.text
-    assert not settings(home).exists()
-    assert not (home / ".diffdata" / "store-key.json").exists()
-    assert not (home / "diffdata-data").exists()
-    assert path.exists()
-
-
-@pytest.mark.parametrize("other", ["", "yes", "x", "write", "Y N"])
-def test_must_refuse_16_only_y_n_or_c_answers_the_screen(home, other):
-    code, script = run(home, f"example-channel, {LINK}", "", "", other, "n", steps=False)
-    assert code == 0
-    assert asked(script, "Write this?") == 2
-    assert "Please type y, n or c." in script.text
-    assert not settings(home).exists()
-
-
-def test_c_asks_each_question_with_the_shown_values_then_shows_the_screen_again(home):
-    # c; then yes to the team values and Enter at every question; then y; keep the team file.
-    answers = [f"example-channel, {LINK}", "", "", "c", "y", "", "", "", "", "", "", "y", "n"]
-    code, script = run(home, *answers, steps=False)
-    assert code == 0
-    assert asked(script, "Write this?") == 2
-    assert asked(script, "Use these?") == 1
-    assert "Channels [Enter keeps: example-channel, C00000002" in script.text
-    assert "Producer handle [Enter for example-project-kkkk]" in script.text
     raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
-    assert raw["sources"]["slack_channels"] == ["example-channel", "C00000002"]
-    assert raw["store"]["producer"] == "example-project-kkkk"
+    assert raw["sources"]["slack_channels"] == ["example-channel"]
 
 
-def test_c_changes_a_value_and_n_on_the_second_screen_writes_nothing(home):
-    answers = [f"example-channel, {LINK}", "", "", "c", "y", "", "other-channel", "", "", "", "n"]
-    code, script = run(home, *answers, steps=False)
+@pytest.mark.parametrize(
+    "channels",
+    ["example-channel", LINK, f"{LINK}, example-channel", f"{LINK}/p1790900000000000, other"],
+)
+def test_must_refuse_29_a_channel_without_a_notice_link_always_gets_the_notice_question(
+    home, channels
+):
+    without = len(setup.parse_channels(channels)[0]) - len(setup.pasted_notices(channels))
+    code, script = run(home, *quick_answers(channels), steps=False)
     assert code == 0
-    assert "  Channels:         other-channel" in script.text
-    assert not settings(home).exists()
+    assert asked(script, "Paste the link, type none") == without
+    raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
+    # Enter at each: none is never written by itself.
+    assert "none" not in raw["sources"].get("slack_notices", {}).values()
 
 
-def test_with_no_channel_link_the_workspace_is_asked(home):
+def test_a_typed_none_at_the_notice_question_is_written(home):
+    code, _ = run(home, "example-channel", "none", "example.slack.com", steps=False)
+    assert code == 0
+    raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
+    assert raw["sources"]["slack_notices"] == {"example-channel": "none"}
+
+
+def test_with_names_only_the_notice_link_gives_the_workspace(home):
+    notice = "https://example.slack.com/archives/C00000003/p1790900000000000"
+    code, script = run(home, "example-channel", notice, steps=False)
+    assert code == 0
+    assert asked(script, "Workspace address") == 0
+    raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
+    assert raw["sources"]["slack_workspace_url"] == "https://example.slack.com"
+    assert raw["sources"]["slack_notices"] == {"example-channel": notice}
+
+
+def test_with_names_only_a_second_notice_from_another_workspace_is_asked_again(home):
+    one = "https://example.slack.com/archives/C00000003/p1790900000000000"
+    other = "https://other.slack.com/archives/C00000004/p1790900000000000"
+    code, script = run(home, "one, two", one, other, "none", steps=False)
+    assert code == 0
+    assert "from another workspace" in script.text
+    raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
+    assert raw["sources"]["slack_notices"] == {"one": one, "two": "none"}
+
+
+def test_with_no_link_at_all_the_workspace_is_asked_last(home):
     code, script = run(home, *quick_answers("example-channel"), steps=False)
     assert code == 0
     assert asked(script, "Workspace address") == 1
+    questions = [line for line in script.shown if line.endswith(": ")]
+    assert questions[-1].startswith("Workspace address")
     raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
     assert raw["sources"]["slack_workspace_url"] == "https://example.slack.com"
 
 
-def test_a_refused_default_data_folder_is_asked_before_the_screen(home):
+def test_a_config_that_appears_while_setup_waits_is_never_written_over(home):
+    path = settings(home)
+
+    class Appearing(Script):
+        def _ask(self, question):
+            if question.startswith("Paste the link"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("# made meanwhile\n", encoding="utf-8")
+            return super()._ask(question)
+
+    script = Appearing(*quick_answers())
+    with pytest.raises(SetupError, match="appeared"):
+        setup.setup(team_file=team_file(home), prompter=script, picker=no_picker, choose=fixed())
+    assert path.read_text(encoding="utf-8") == "# made meanwhile\n"
+
+
+def test_a_refused_default_data_folder_is_asked_before_the_channels(home):
     (home / "diffdata-data").write_text("not a folder", encoding="utf-8")
     good = home / "good-data"
     # No picker: type the path; it's shown again; Enter uses it. Then the short setup.
@@ -1098,29 +1162,12 @@ def test_a_refused_default_data_folder_is_asked_before_the_screen(home):
     assert raw["local"]["data_dir"] == str(good.resolve())
 
 
-def test_a_rerun_still_asks_each_question_and_has_no_c(home):
+def test_a_change_has_no_c(home):
     existing(home)
     before = settings(home).read_bytes()
-    _, script = run(home, *CHANGE[:-1], "c", "n", team=None)
+    _, script = change(home, *CHANGE[:-1], "c", "n")
     assert asked(script, "Write this to") == 2  # c isn't an answer there: asked again
-    assert asked(script, "Write this?") == 0
     assert settings(home).read_bytes() == before
-
-
-def test_a_config_that_goes_away_during_change_it_stays_a_rerun(home):
-    path = existing(home)
-
-    class Moving(Script):
-        def _ask(self, question):
-            if question.startswith("Change it?"):
-                path.rename(path.with_name("moved.toml"))
-            return super()._ask(question)
-
-    script = Moving("y", *CHANGE[1:])
-    setup.setup(team_file=None, prompter=script, picker=no_picker, choose=fixed())
-    assert "Your config.toml has these team values:" in script.text
-    assert asked(script, "Write this?") == 0
-    assert "slack_opted_out" in path.read_text(encoding="utf-8")
 
 
 def test_a_link_with_a_bad_workspace_asks_for_the_channels_again(home):
@@ -1128,15 +1175,17 @@ def test_a_link_with_a_bad_workspace_asks_for_the_channels_again(home):
     code, script = run(home, bad, *quick_answers(), steps=False)
     assert code == 0
     assert asked(script, "Channels") == 2
+    assert "Give the channels again." in script.text
     raw = tomllib.loads(settings(home).read_text(encoding="utf-8"))
     assert raw["sources"]["slack_workspace_url"] == "https://example.slack.com"
 
 
-def test_a_bad_link_workspace_after_c_asks_for_the_channels_again(home):
+def test_a_bad_link_workspace_in_a_change_asks_for_the_channels_again(home):
+    existing(home)
     bad = "https://-example.slack.com/archives/C00000002"
-    # c; yes to the team values; data folder; a bad link, then a good one; workspace; handle.
-    answers = [f"example-channel, {LINK}", "", "", "c", "y", "", bad, LINK, "", "", "", "y", "n"]
-    code, script = run(home, *answers, steps=False)
+    # yes to the team values; data folder; a bad link, then a good one; workspace; notice;
+    # handle; write.
+    code, script = change(home, "y", "", bad, LINK, "", "", "", "y")
     assert code == 0
     assert "Give the channels again." in script.text
 
@@ -1172,34 +1221,18 @@ def test_a_safety_question_takes_only_y_or_n():
     assert script.text.count("Please type y or n.") == 3
 
 
-@pytest.mark.parametrize(
-    ("where", "question", "steps"),
-    [
-        (3, "Write this?", False),  # the summary screen
-        (0, "Use these?", True),  # after c
-    ],
-)
-def test_must_refuse_16_enter_at_a_first_setup_question_asks_again(home, where, question, steps):
-    answers = quick_answers() if not steps else fresh_answers()
-    answers.insert(where, "")
-    code, script = run(home, *answers, steps=steps)
+def test_must_refuse_16_enter_at_a_change_question_asks_again(home):
+    answers = fresh_answers()
+    answers.insert(0, "")  # Use these?
+    code, script = run(home, *answers)
     assert code == 0
-    asked = [line for line in script.shown if line.startswith(question)]
-    assert len(asked) == 2
-
-
-def test_enter_at_change_it_asks_again(home):
-    path = existing(home)
-    before = path.read_bytes()
-    _, script = run(home, "", "n", team=None)
-    assert sum(line.startswith("Change it?") for line in script.shown) == 2
-    assert path.read_bytes() == before
+    assert asked(script, "Use these?") == 2
 
 
 def test_enter_at_replacing_an_old_backup_asks_again(home):
     path = existing(home)
     (path.parent / setup.BACKUP_NAME).write_text("older backup\n", encoding="utf-8")
-    _, script = run(home, *CHANGE, "", "n", team=None)
+    _, script = change(home, *CHANGE, "", "n")
     assert sum(line.startswith("There's an older") for line in script.shown) == 2
 
 
@@ -1207,9 +1240,8 @@ def test_enter_at_replacing_a_key_asks_again(home):
     other = {**KEY, "client_email": "other@example-project.iam.gserviceaccount.com"}
     key = write_key(home, data=other)
     before = key.read_bytes()
-    answers = fresh_answers()
-    answers += ["", "n"]  # replace? Enter asks again, then no (so the team file is kept)
-    _, script = run(home, *answers)
+    # replace? Enter asks again, then no (so the team file is kept)
+    _, script = run(home, *quick_answers(), "", "n", steps=False)
     assert sum(line.startswith("There's a different store key") for line in script.shown) == 2
     assert key.read_bytes() == before
 
@@ -1218,8 +1250,7 @@ def test_with_no_change_the_team_files_parts_can_still_be_put_in_place(home):
     path = existing(home)
     before = path.read_bytes()
     team = team_file(home)
-    # Change it? no; put the key and client file in place anyway? yes
-    code, script = run(home, "n", "y", team=team)
+    code, script = run(home, "y", team=team)  # put the key and client file in place anyway? yes
     assert code == 0
     assert path.read_bytes() == before  # the team values weren't used (16)
     assert setup.push.read_key(home / ".diffdata" / "store-key.json") == KEY
@@ -1232,7 +1263,8 @@ def test_with_no_change_the_team_files_parts_can_still_be_put_in_place(home):
 def test_with_no_change_and_a_no_the_team_file_is_left_alone(home):
     existing(home)
     team = team_file(home)
-    run(home, "n", "n", team=team)
+    _, script = run(home, "n", team=team)
+    assert script.answers == []
     assert not (home / ".diffdata" / "store-key.json").exists()
     assert team.exists()
 
@@ -1248,7 +1280,7 @@ def test_a_name_typed_in_capitals_stays_a_name(home, name):
 
 def test_with_no_change_a_matching_team_file_says_it_matches(home):
     existing(home)  # bucket example-bucket, folder team-a, project example-project
-    _, script = run(home, "n", "n", team=team_file(home))
+    _, script = run(home, "n", team=team_file(home))
     assert "bucket example-bucket, folder team-a, project example-project" in script.text
     assert "These match your config.toml." in script.text
     assert "push will fail" not in script.text
@@ -1258,11 +1290,12 @@ def test_with_no_change_a_team_file_for_another_folder_warns_before_the_offer(ho
     path = existing(home)
     before = path.read_bytes()
     other = team_file(home, name="team-b", folder="team-b")
-    # Change it? no; put in place anyway? Enter asks again, then no
-    _, script = run(home, "n", "", "n", team=other)
+    # Put in place anyway? Enter asks again, then no
+    _, script = run(home, "", "n", team=other)
     text = script.text
     assert "folder team-b" in text
-    assert "don't match" in text and "push will fail" in text and "answer y to Change it" in text
+    assert "don't match" in text and "push will fail" in text
+    assert "run uv run diffdata settings, answer y to Change something and n to Use these" in text
     assert text.index("push will fail") < text.index("in place anyway?")
     assert sum(line.startswith("Put the team file's") for line in script.shown) == 2
     assert path.read_bytes() == before
@@ -1286,9 +1319,7 @@ def test_must_refuse_18_a_kept_different_key_keeps_the_team_file(home):
     other = {**KEY, "client_email": "other@example-project.iam.gserviceaccount.com"}
     write_key(home, data=other)
     team = team_file(home)
-    answers = fresh_answers()
-    answers += ["n"]  # replace the key? no
-    _, script = run(home, *answers, team=team)
+    _, script = run(home, *quick_answers(), "n", team=team, steps=False)  # replace the key? no
     assert team.exists()
     assert "Kept the team file" in script.text and "store key is not in place" in script.text
     assert "Deleted the team file" not in script.text
@@ -1299,9 +1330,8 @@ def test_must_refuse_18_a_kept_client_file_keeps_the_team_file(home):
     folder.mkdir()
     (folder / "google-client.json").write_text('{"installed": {"client_id": "other"}}\n')
     team = team_file(home)
-    answers = fresh_answers()
-    answers += ["n"]  # replace the client file? no
-    _, script = run(home, *answers, team=team)
+    # replace the client file? no
+    _, script = run(home, *quick_answers(), "n", team=team, steps=False)
     assert team.exists()
     assert setup.push.read_key(folder / "store-key.json") == KEY  # the key went in
     assert "Google client file is not in place" in script.text
@@ -1310,10 +1340,10 @@ def test_must_refuse_18_a_kept_client_file_keeps_the_team_file(home):
 
 def test_with_every_part_already_the_same_the_team_file_is_deleted(home):
     team = team_file(home)
-    run(home, *fresh_answers(), team=team)  # puts both in place; deletes the file
+    run(home, *quick_answers(), team=team, steps=False)  # puts both in place; deletes the file
     settings(home).unlink()
     team = team_file(home)
-    _, script = run(home, *fresh_answers(), team=team)
+    _, script = run(home, *quick_answers(), team=team, steps=False)
     assert "is the same as the team file's" in script.text
     assert not team.exists()
 
@@ -1348,9 +1378,7 @@ def test_a_hand_saved_key_with_the_same_contents_counts_as_the_same(home):
 
 def test_a_key_with_different_contents_is_still_different(home):
     write_key(home, data={**KEY, "private_key_id": "another"})
-    answers = fresh_answers()
-    answers += ["n"]  # replace? no
-    _, script = run(home, *answers)
+    _, script = run(home, *quick_answers(), "n", steps=False)  # replace? no
     assert any(line.startswith("There's a different store key") for line in script.shown)
 
 
@@ -1421,9 +1449,11 @@ def notices(home: Path) -> dict | None:
 
 
 def first(home, *notice_answers: str, channels: str = f"example-channel, {LINK}"):
-    """A short first setup with these answers at the notice questions (and any asked again)."""
-    space = [] if "/archives/" in channels else ["example.slack.com"]
-    return run(home, channels, *space, *notice_answers, "y", steps=False)
+    """A short first setup with these answers at the notice questions (and any asked again),
+    then the workspace if no link gives it."""
+    gives = any("/archives/" in answer for answer in (channels, *notice_answers))
+    space = [] if gives else ["example.slack.com"]
+    return run(home, channels, *notice_answers, *space, steps=False)
 
 
 def test_each_channel_gets_one_notice_question_after_the_channels(home):
@@ -1544,7 +1574,7 @@ def test_must_refuse_21_a_link_keyed_channel_is_matched_by_its_id():
 # A re-run: change it; use the team values; keep the data folder; these channels; keep the
 # workspace; then the notice answers; keep the handle; write.
 def rerun(home, channels: str, *notice_answers: str):
-    return run(home, "y", "y", "", channels, "", *notice_answers, "", "y", team=None)
+    return change(home, "y", "", channels, "", *notice_answers, "", "y")
 
 
 KEPT = {
@@ -1567,7 +1597,7 @@ def test_must_refuse_22_enter_keeps_every_entry_on_a_rerun(home):
 
 def test_must_refuse_22_entries_for_unlisted_channels_stay(home):
     existing(home)
-    code, script = run(home, *CHANGE, team=None)  # only new-channel, Enter at its notice
+    code, script = change(home, *CHANGE)  # only new-channel, Enter at its notice
     assert code == 0
     assert notices(home) == KEPT
     assert "No notice link yet for: new-channel." in script.text
@@ -1603,10 +1633,10 @@ def test_must_refuse_23_the_link_check_makes_no_network_call(home, monkeypatch):
     assert notices(home) == {"C00000002": NOTICE, "example-channel": "none"}
 
 
-def test_must_refuse_24_each_notice_is_on_the_screen_before_the_yes(home):
+def test_must_refuse_24_each_notice_is_shown_before_it_is_written(home):
     code, script = first(home, "none", NOTICE)
     assert code == 0
-    screen = script.shown.index(next(s for s in script.shown if s.startswith("Write this?")))
+    screen = script.shown.index(next(s for s in script.shown if s.startswith("Wrote ")))
     before = script.shown[:screen]
     assert f"  Notices:          example-channel: {setup.NONE_SHOWN}" in before
     assert (
@@ -1624,11 +1654,11 @@ def test_must_refuse_24_a_rerun_shows_each_notice_before_its_yes(home):
     assert f"                    old-channel: {setup.NONE_SHOWN}" in before
 
 
-def test_c_asks_each_notice_with_the_shown_one_as_default(home):
-    # Notices: Enter, then a link; c; yes to the team values; Enter at every question
-    # (the notices too); y; keep the team file.
-    answers = [f"example-channel, {LINK}", "", NOTICE, "c", "y", "", "", "", "", "", ""]
-    code, script = run(home, *answers, "y", "n", steps=False)
+def test_a_change_asks_each_notice_with_the_saved_one_as_default(home):
+    # The short setup: Enter, then a link. Then the change: yes to the team values; Enter at
+    # every question (the notices too); write.
+    first(home, "", NOTICE)
+    code, script = change(home, "y", "", "", "", "", "", "", "y")
     assert code == 0
     assert "press Enter to keep the notice posted" in script.text
     assert notices(home) == {"C00000002": NOTICE}
@@ -1651,7 +1681,7 @@ def test_a_kept_link_from_another_workspace_says_so(home):
     existing(home)
     # Change it; team values; data folder; the channel; a new workspace; Enter keeps the
     # notice; handle; write.
-    code, script = run(home, "y", "y", "", "C00000002", "other.slack.com", "", "", "y", team=None)
+    code, script = change(home, "y", "", "C00000002", "other.slack.com", "", "", "y")
     assert code == 0
     assert "keep the notice posted" in script.text
     assert script.text.count(", from another workspace") == 2  # the question and the screen
@@ -1726,16 +1756,6 @@ def test_a_channel_named_like_the_opt_out_list_can_have_a_notice(home):
     assert notices(home) == {"opt-out-feedback": "none"}
 
 
-def test_after_c_a_notice_for_a_channel_taken_off_isnt_written(home):
-    # Notices: none and none; c; team values; data folder; only beta-channel; workspace;
-    # Enter keeps its none; handle; then y.
-    answers = ["alpha-channel, beta-channel", "example.slack.com", "none", "none", "c"]
-    answers += ["y", "", "beta-channel", "", "", "", "y", "n"]
-    code, script = run(home, *answers, steps=False)
-    assert code == 0
-    assert notices(home) == {"beta-channel": "none"}
-
-
 # --- send_not_approved (#150, item 5; must refuse 25 to 27) ---------------------------------
 
 
@@ -1743,11 +1763,25 @@ def written_send(home) -> str:
     return tomllib.loads(settings(home).read_text(encoding="utf-8"))["store"]["send_not_approved"]
 
 
-def test_must_refuse_25_another_answer_asks_again_and_enter_takes_y_on_a_first_run(home):
-    # #161: Enter takes y on a first run, with one plain sentence on what it means.
-    code, script = run(
-        home, *quick_answers(), team=team_file(home), steps=False, not_approved=("maybe", ""),
-    )  # fmt: skip
+def test_a_first_run_sends_not_approved_copies_without_asking(home):
+    # #163: a default taken without asking, shown before it's written.
+    code, script = run(home, *quick_answers(), steps=False, not_approved=())
+    assert code == 0
+    assert written_send(home) == "yes"
+    assert setup.NOT_APPROVED_QUESTION not in script.text
+    written = script.shown.index(next(s for s in script.shown if s.startswith("Wrote ")))
+    before = "\n".join(script.shown[:written])
+    assert "Not approved:     yes, to the part never given to consumers" in before
+
+
+def test_must_refuse_25_another_answer_asks_again_and_enter_takes_y_with_no_answer_yet(home):
+    # #161: Enter takes y when there's no answer yet, with one plain sentence on what it means.
+    path = existing(home)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace('send_not_approved = "yes"\n', ""),
+        encoding="utf-8",
+    )
+    code, script = change(home, *CHANGE, not_approved=("maybe", ""))
     assert code == 0
     assert written_send(home) == "yes"
     assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} [Y/n]") == 2
@@ -1758,17 +1792,16 @@ def test_must_refuse_25_another_answer_asks_again_and_enter_takes_y_on_a_first_r
 
 
 def test_must_refuse_25_the_answer_is_on_the_screen_before_the_typed_y(home):
-    # The summary still needs its typed y: Enter there asks again (must-refuse 16).
-    code, script = run(
-        home, *quick_answers(), team=team_file(home), steps=False, not_approved=("",)
-    )
-    question = next(i for i, line in enumerate(script.shown) if line.startswith("Write this?"))
+    existing(home)
+    _, script = change(home, *CHANGE, not_approved=("",))
+    question = next(i for i, line in enumerate(script.shown) if line.startswith("Write this to"))
     before = "\n".join(script.shown[:question])
     assert "Not approved:     yes, to the part never given to consumers" in before
 
 
 def test_must_refuse_25_n_writes_no(home):
-    run(home, *quick_answers(), team=team_file(home), steps=False, not_approved=("n",))
+    existing(home)
+    change(home, *CHANGE, not_approved=("n",))
     assert written_send(home) == "no"
 
 
@@ -1786,7 +1819,7 @@ def saved_send(home, value: str) -> Path:
 def test_must_refuse_26_a_rerun_shows_yes_and_enter_keeps_it(home):
     path = saved_send(home, '"yes"')
     old = tomllib.loads(path.read_text(encoding="utf-8"))
-    code, script = run(home, *CHANGE, team=None, not_approved=("maybe", ""))
+    code, script = change(home, *CHANGE, not_approved=("maybe", ""))
     assert code == 0
     assert "Your config.toml says: yes." in script.text
     assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} [Y/n]") == 2
@@ -1808,7 +1841,7 @@ def test_must_refuse_25_any_saved_value_but_yes_has_no_default(home, value, show
     # #162: Enter means yes only with no answer yet or an exact "yes": a saved "No", "n",
     # false or "" needs a typed y or n, so Enter never turns it into yes.
     saved_send(home, value)
-    code, script = run(home, *CHANGE, team=None, not_approved=("", "", "n"))
+    code, script = change(home, *CHANGE, not_approved=("", "", "n"))
     assert code == 0
     assert f"Your config.toml says: {shown}." in script.text
     assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} [y/n]") == 3
@@ -1822,7 +1855,7 @@ def test_must_refuse_25_with_no_saved_value_enter_means_yes(home):
         path.read_text(encoding="utf-8").replace('send_not_approved = "yes"\n', ""),
         encoding="utf-8",
     )
-    code, script = run(home, *CHANGE, team=None, not_approved=("",))
+    code, script = change(home, *CHANGE, not_approved=("",))
     assert code == 0 and "Your config.toml says" not in script.text
     assert written_send(home) == "yes"
 
@@ -1830,7 +1863,7 @@ def test_must_refuse_25_with_no_saved_value_enter_means_yes(home):
 def test_must_refuse_26_a_rerun_n_changes_only_that_key(home):
     path = existing(home)
     old = tomllib.loads(path.read_text(encoding="utf-8"))
-    run(home, *CHANGE, team=None, not_approved=("n",))
+    change(home, *CHANGE, not_approved=("n",))
     new = tomllib.loads(path.read_text(encoding="utf-8"))
     assert new["store"].pop("send_not_approved") == "no"
     assert old["store"].pop("send_not_approved") == "yes"
@@ -1843,7 +1876,7 @@ def test_must_refuse_26_a_rerun_n_changes_only_that_key(home):
 def test_must_refuse_26_change_it_no_leaves_the_value_alone(home):
     path = existing(home)
     before = path.read_bytes()
-    code, script = run(home, "n", team=None, not_approved=())
+    code, script = run(home, team=None, not_approved=())
     assert code == 0
     assert path.read_bytes() == before
     assert setup.NOT_APPROVED_QUESTION not in script.text
@@ -1851,7 +1884,8 @@ def test_must_refuse_26_change_it_no_leaves_the_value_alone(home):
 
 @pytest.mark.parametrize("answer, written", [("y", "yes"), ("n", "no")])
 def test_must_refuse_27_only_yes_or_no_is_written_and_push_takes_it(home, answer, written):
-    run(home, *quick_answers(), team=team_file(home), steps=False, not_approved=(answer,))
+    existing(home)
+    change(home, *CHANGE, not_approved=(answer,))
     assert written_send(home) == written
     push.settings(config_module.load_config(settings(home)))  # raises if push refuses it
 
@@ -1866,15 +1900,6 @@ def test_must_refuse_27_push_still_refuses_a_hand_typed_value(home):
     )
     with pytest.raises(push.PushError, match="send_not_approved"):
         push.settings(config_module.load_config(path))
-
-
-def test_after_c_on_a_first_run_the_question_shows_the_answer_not_a_config(home):
-    path = team_file(home)
-    code, script = run(home, *fresh_answers(), team=path, not_approved=("y", "n"))
-    assert code == 0
-    assert "You answered: yes." in script.text
-    assert "Your config.toml says" not in script.text
-    assert written_send(home) == "no"
 
 
 # --- the notice's link at the channel question (#156) --------------------------------------
@@ -1949,21 +1974,21 @@ def test_156_must_refuse_5_two_notice_links_for_one_channel_are_refused():
 
 
 def test_156_must_refuse_5_nothing_is_written_and_the_channels_are_asked_again(home):
-    # Two notices, then stop at the summary: no file. Then the answer again with one notice.
+    # Two notices: refused, nothing written, asked again. Then the answer with one notice.
     script = Script(f"example-channel, {NOTICE}, {NOTICE_TWO}", f"example-channel, {NOTICE}",
-                    "none", "n")  # fmt: skip
+                    "none")  # fmt: skip
     code = setup.setup(team_file=team_file(home), prompter=script, picker=no_picker,
                        choose=fixed())  # fmt: skip
     assert code == 0
     assert "two different notice links" in script.text
     assert asked(script, "Channels") == 2
-    assert not settings(home).exists()
+    assert notices(home) == {"example-channel": "none", "C00000002": NOTICE}
 
 
 def test_156_must_refuse_4_a_rerun_shows_old_and_new_and_n_changes_nothing(home):
     path = existing(home)
     before = path.read_bytes()
-    code, script = run(home, "y", "y", "", f"old-channel, {NOTICE}", "", "", "", "n", team=None)
+    code, script = change(home, "y", "", f"old-channel, {NOTICE}", "", "", "", "n")
     assert code == 0
     assert path.read_bytes() == before
     assert "Notice link for C00000002" not in script.text
@@ -1981,15 +2006,14 @@ def test_156_must_refuse_4_a_rerun_shows_old_and_new_and_n_changes_nothing(home)
 
 def test_156_must_refuse_4_a_rerun_changes_the_notice_only_after_y(home):
     existing(home)
-    code, _ = run(home, "y", "y", "", f"old-channel, {NOTICE}", "", "", "", "y", team=None)
+    code, _ = change(home, "y", "", f"old-channel, {NOTICE}", "", "", "", "y")
     assert code == 0
     assert notices(home) == {"old-channel": "none", "C00000002": NOTICE}
 
 
 def test_156_a_rerun_shows_a_notice_added_where_there_was_none(home):
     existing(home)
-    _, script = run(home, "y", "y", "", f"new-channel, {OTHER_CHANNEL}", "", "", "", "n",
-                    team=None)  # fmt: skip
+    _, script = change(home, "y", "", f"new-channel, {OTHER_CHANNEL}", "", "", "", "n")
     when = setup.notice_time("1700000000")
     assert (
         f"C00000003 (a channel ID): the notice posted {when} (was: {setup.NOT_ADDED})"
@@ -2011,7 +2035,7 @@ def test_156_enter_never_turns_a_saved_message_link_into_a_notice(home):
         ),
         encoding="utf-8",
     )
-    code, script = run(home, "y", "y", "", "", "", "", "", "y", team=None)
+    code, script = change(home, "y", "", "", "", "", "", "y")
     assert code == 0
     assert asked(script, ASK_NOTICE) == 1
     assert "Notice for C00000002" not in script.text
@@ -2038,7 +2062,7 @@ def name_keyed(home: Path) -> Path:
 
 def test_156_a_pasted_notice_also_changes_the_old_one_keyed_by_name(home):
     name_keyed(home)
-    code, script = run(home, "y", "y", "", NOTICE, "", "", "y", team=None)
+    code, script = change(home, "y", "", NOTICE, "", "", "y")
     assert code == 0
     assert notices(home) == {"old-channel": "none", "my-channel": NOTICE, "C00000002": NOTICE}
     old = setup.notice_time("1790900000")
@@ -2055,7 +2079,7 @@ def test_156_a_pasted_notice_also_changes_the_old_one_keyed_by_name(home):
 def test_156_a_notice_from_the_same_minute_still_shows_it_changed(home):
     existing(home)
     same_minute = "https://example.slack.com/archives/C00000002/p1790900005000000"
-    _, script = run(home, "y", "y", "", same_minute, "", "", "n", team=None)
+    _, script = change(home, "y", "", same_minute, "", "", "n")
     old = setup.notice_time("1790900000", seconds=True)
     new = setup.notice_time("1790900005", seconds=True)
     assert f"(was: the notice posted {old}, now the notice posted {new})" in script.text
@@ -2076,7 +2100,7 @@ def two_names(home: Path) -> Path:
 
 def test_156_every_name_key_that_changes_is_on_the_summary(home):
     two_names(home)
-    _, script = run(home, "y", "y", "", NOTICE, "", "", "n", team=None)
+    _, script = change(home, "y", "", NOTICE, "", "", "n")
     line = next(s for s in script.shown if "C00000002 (a channel ID)" in s and "Notices" in s)
     assert f"was: the notice posted {setup.notice_time('1790900000')}" in line
     assert (
@@ -2088,7 +2112,7 @@ def test_156_every_name_key_that_changes_is_on_the_summary(home):
 def test_156_keeping_a_name_keyed_notice_never_looks_like_removing_it(home):
     name_keyed(home)
     # The channel's own link, then Enter at its notice question: the name-keyed notice stays.
-    code, script = run(home, "y", "y", "", LINK, "", "", "", "y", team=None)
+    code, script = change(home, "y", "", LINK, "", "", "", "y")
     assert code == 0
     old = setup.notice_time("1790900000")
     assert f"press Enter to keep the notice posted {old}" in script.text
@@ -2111,7 +2135,7 @@ def test_156_a_key_that_isnt_a_channel_name_is_never_changed_or_printed(home):
     )
     path.write_text(text, encoding="utf-8")
     before = path.read_bytes()
-    code, script = run(home, "y", "y", "", NOTICE, "", "", "n", team=None)
+    code, script = change(home, "y", "", NOTICE, "", "", "n")
     assert code == 0
     assert odd not in script.text
     assert "also under the name" not in script.text
@@ -2142,7 +2166,7 @@ def test_settings_shows_each_setting_and_how_to_change_them(home, capsys):
         "Producer handle:  saved-handle-1 (a pseudonym)",
         "Not approved:     send yes",
         "2 opted-out people, 1 canvases, 1 Google Docs listed",
-        "run `uv run diffdata setup` in your own terminal and answer y to Change it",
+        "run `uv run diffdata settings` in your own terminal and answer y to Change something",
         f"editing {path}",
     ):
         assert shown in out, shown
@@ -2216,3 +2240,97 @@ def test_settings_with_bad_types_says_what_to_fix_without_a_traceback(home, caps
     assert cli.main(["settings"]) == 1
     out = capsys.readouterr().out
     assert out.startswith("diffdata settings: ") and "Traceback" not in out
+
+
+# --- #163: `diffdata settings` asks whether to change them; a re-run of setup changes nothing
+
+
+def settings_run(home, *answers, person=True, not_approved=("n",)) -> tuple[int, Script]:
+    script = Script(*answers, not_approved=not_approved)
+    code = setup.settings_command(person, prompter=script, picker=no_picker, choose=fixed())
+    return code, script
+
+
+@pytest.mark.parametrize("answer", ["", "n", "No"])
+def test_settings_shows_then_enter_or_n_changes_nothing(home, answer):
+    path = existing(home)
+    before = path.read_bytes()
+    code, script = settings_run(home, answer)
+    assert code == 0 and script.answers == []
+    assert script.shown[0].startswith("Your settings, from ")
+    assert script.shown[-1] == setup.CHANGE_QUESTION
+    assert setup.SETTINGS_CHANGE in script.shown
+    assert path.read_bytes() == before
+
+
+def test_settings_y_asks_each_question_with_the_current_values_as_defaults(home):
+    path = existing(home)
+    code, script = settings_run(home, "y", *CHANGE)
+    assert code == 0
+    assert "Your config.toml has these team values:" in script.text
+    assert "Channels [Enter keeps: old-channel; what you type replaces this list]" in script.text
+    assert "Producer handle [Enter for saved-handle-1]" in script.text
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["sources"]["slack_channels"] == [
+        "new-channel"
+    ]
+    assert (path.parent / setup.BACKUP_NAME).exists()
+
+
+def test_settings_another_answer_asks_again(home):
+    existing(home)
+    _, script = settings_run(home, "maybe", "")
+    assert asked(script, setup.CHANGE_QUESTION) == 2
+    assert "Please type y or n, or press Enter for n." in script.text
+
+
+def test_settings_outside_a_terminal_only_shows_them(home):
+    path = existing(home)
+    before = path.read_bytes()
+    code, script = settings_run(home, person=False)
+    assert code == 0
+    assert setup.CHANGE_QUESTION not in script.shown
+    assert script.shown[-1] == setup.SETTINGS_ELSEWHERE
+    assert path.read_bytes() == before
+
+
+def test_the_settings_command_asks_only_a_person_and_never_under_claude(home, monkeypatch):
+    seen = []
+    monkeypatch.setattr(setup, "settings_command", lambda person: seen.append(person) or 0)
+    monkeypatch.setattr(cli.review, "in_terminal", lambda i, o: True)
+    monkeypatch.delenv("CLAUDECODE", raising=False)
+    assert cli.main(["settings"]) == 0
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert cli.main(["settings"]) == 0
+    monkeypatch.setattr(cli.review, "in_terminal", lambda i, o: False)
+    monkeypatch.delenv("CLAUDECODE")
+    assert cli.main(["settings"]) == 0
+    assert seen == [True, False, False]
+
+
+def test_a_rerun_of_setup_points_to_settings_and_changes_nothing(home):
+    path = existing(home)
+    before = path.read_bytes()
+    code, script = run(home, team=None, not_approved=())
+    assert code == 0 and script.answers == []
+    assert setup.ALREADY.format(path=path) in script.shown
+    assert not any(line.endswith(("? [y/n] ", ": ")) for line in script.shown)
+    assert path.read_bytes() == before
+    assert not (path.parent / setup.BACKUP_NAME).exists()
+
+
+def test_must_refuse_30_a_team_file_that_doesnt_match_is_never_applied_without_a_question(home):
+    path = existing(home)
+    before = path.read_bytes()
+    other = team_file(home, name="team-b", folder="team-b")
+    code, script = run(home, "y", team=other)  # put its key in place anyway? yes
+    assert code == 0
+    assert "don't match" in script.text
+    assert asked(script, "Put the team file's") == 1
+    assert path.read_bytes() == before  # its team values were never applied
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["store"]["folder"] == "team-a"
+    assert other.exists()
+
+
+def test_a_change_needs_a_config(home):
+    with pytest.raises(SetupError, match="There's no config.toml yet"):
+        change(home)

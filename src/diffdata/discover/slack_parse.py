@@ -264,6 +264,17 @@ def search_messages(tool_response) -> list[tuple[str, str, str | None]] | None:
 def block_parts(block: str, who: str | None) -> tuple[str, str, list[str], dict] | None:
     """One message's author, TS, text lines and detail lines, or None if its From, Time and
     Message TS lines aren't in the connector's shape."""
+    header = block_header(block, who)
+    if header is None:
+        return None
+    who, ts, lines = header
+    lines, meta = split_details(lines)
+    return who, ts, lines, meta
+
+
+def block_header(block: str, who: str | None) -> tuple[str, str, list[str]] | None:
+    """One message's author and TS, and the lines after its From, Time and Message TS lines,
+    or None if those aren't in the connector's shape."""
     lines = block.strip("\n").split("\n")
     ts = None
     while lines and ts is None:
@@ -276,8 +287,7 @@ def block_parts(block: str, who: str | None) -> tuple[str, str, list[str], dict]
             return None
     if ts is None or who is None or not TS.fullmatch(ts):
         return None
-    lines, meta = split_details(lines)
-    return who, ts, lines, meta
+    return who, ts, lines
 
 
 def parse_block(block: str, who: str | None) -> Message | None:
@@ -471,21 +481,48 @@ def passed_above(line: str) -> bool:
     return bool(detail_line(line) or DETAIL_START.match(unquoted(line)))
 
 
-def unread_parts(tool_response) -> list[list[str]]:
-    """The lines the guard looks at in a channel read, part by part (unread_thread_lines())."""
+def guard_parts(tool_response) -> list[tuple[list[str], int | None]]:
+    """The lines the guard looks at in a channel read, part by part, each with where it
+    refuses them (refused_at(), forward_above_details()), or None (unread_thread_lines())."""
     text = result_text(tool_response)
     markers = list(MARKER.finditer(text))  # as parse_result splits it
-    unread = [text[: markers[0].start()] if markers else text]
+    first = (text[: markers[0].start()] if markers else text).split("\n")
+    found = [(first, refused_at(first))]
     for i, marker in enumerate(markers):
         end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
         block = text[marker.end() : end]
         if marker["replies"]:
-            unread.append(block)
-        elif parts := block_parts(block, marker["who"]):
+            lines = block.split("\n")
+            found.append((lines, refused_at(lines)))
+        elif header := block_header(block, marker["who"]):
             # The parser's text, with the detail lines it read taken out: a Thread line the
             # guard passes in it is one the parser didn't read.
-            unread.append("\n".join(parts[2]))
-    return [part.split("\n") for part in unread]
+            kept = "\n".join(split_details(header[2])[0]).split("\n")
+            at = refused_at(kept)
+            if at is None and (place := forward_above_details(header[2])) is not None:
+                # Shown with the detail lines it read, which may be a forward's own text.
+                kept, at = header[2], place
+            found.append((kept, at))
+    return found
+
+
+def forward_above_details(lines: list[str]) -> int | None:
+    """For the guard (#163): where the line above the detail lines the parser read in a
+    message's lines, past blank lines, starts like a forward (is_forward_opening()), or, when
+    forwarded entries follow those detail lines, any line above them does; else None.
+    Then those detail lines may be a forward's own text, under a second opening the parser
+    took for the real one, so the page is refused rather than saved with them."""
+    text, meta, forwarded = split_tail(lines)
+    if not meta or not text:
+        return None
+    if is_forward_opening(text[-1]):
+        return len(text) - 1
+    if forwarded:
+        # A forward's text can run over several lines before the detail line it holds: with
+        # forwards below the detail lines, any line above them that starts like a forward
+        # counts too (#163 review).
+        return next((i for i in range(len(text) - 1, -1, -1) if is_forward_opening(text[i])), None)
+    return None
 
 
 def refused_at(lines: list[str]) -> int | None:
@@ -502,13 +539,14 @@ def unread_thread_lines(tool_response) -> int:
     (#159). Only where the connector writes it counts (thread_place()): in what the parser
     kept as a post's text, there's a Thread detail line it didn't read, or the line there
     looks like a Thread line. The same goes for the text under a replies line, which
-    parse_result passes over, and the text before the first message.
+    parse_result passes over, and the text before the first message. A post whose line
+    above the detail lines read starts like a forward counts too (forward_above_details()).
     A line that only looks like one higher up in a post's text is text. Anything but 0 means
     the connector's format may have changed, or a message's last line looks like a Thread
     line, and the hook refuses the page. A message the parser couldn't read at all is left
     out here: parse_result counts it, and that keeps the channel's start point where it was
     (slack_state)."""
-    return sum(refused_at(lines) is not None for lines in unread_parts(tool_response))
+    return sum(at is not None for _, at in guard_parts(tool_response))
 
 
 # The masked shape of the lines a refusal is about (#161), so a stop can be diagnosed from
@@ -597,8 +635,7 @@ def refused_shapes(tool_response) -> list[list[str]]:
     most SHAPE_LINES lines, then how many more there were. Each line starts with its tag
     (line_tag()), which names only what kind of line it is."""
     shapes = []
-    for lines in unread_parts(tool_response):
-        at = refused_at(lines)
+    for lines, at in guard_parts(tool_response):
         if at is None:
             continue
         window = trim_blank(lines[max(at - 1, 0) :])

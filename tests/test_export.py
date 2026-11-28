@@ -84,6 +84,7 @@ class World:
         self.fetched: set[str] = set()
         self.complete = True
         self.pushed_with: list[str | None] = []
+        self.last_message: str | None = None  # from the Stop hook's mark (#163)
 
     def ask(self, question: str) -> str:
         self.asked.append(question)
@@ -94,7 +95,7 @@ class World:
     def say(self, text: str) -> None:
         self.said.append(str(text))
 
-    def claude(self, argv: list[str]) -> None:
+    def claude(self, argv: list[str]) -> str | None:
         self.claude_argv.append(argv)
         test = argv[-1].endswith("test")
         self.calls.append("claude test" if test else "claude")
@@ -102,6 +103,7 @@ class World:
             write_run(self.data, test, saved=self.hook_saves)
             if not test:
                 self.read |= self.approved
+        return self.last_message
 
     def review(self, config, *rest) -> int:
         assert not rest, "the review gets no answer and no streams from export"
@@ -832,7 +834,9 @@ def under_export(folder: Path, **changes) -> dict:
 def test_the_stop_hook_marks_claude_finished_on_a_closing_line(export_folder, line):
     message = f"Built 3 channels.\n\n`{line}`\n"
     assert export.claude_finished(stop_payload(message), under_export(export_folder)) == 0
-    assert (export_folder / export.DONE_NAME).exists()
+    # #163: with the message in it, for the export to show after closing Claude.
+    assert export.read_mark(export_folder / export.DONE_NAME) == message
+    assert [p.name for p in export_folder.iterdir()] == [export.DONE_NAME]
 
 
 def test_the_closing_lines_are_the_ones_slack_export_writes():
@@ -1048,3 +1052,98 @@ def test_a_process_that_survives_the_kill_says_what_to_do(quick, monkeypatch, ca
     export.close(child)
     assert child.poll() is not None
     assert export.STILL_RUNNING in capsys.readouterr().out
+
+
+# #163: Claude's last message, shown after the export closes Claude (its screen is cleared)
+
+CLOSING = f"Stopped: 0 channels read.\n\n{export.CLOSING_LINE}"
+
+
+def test_after_closing_claude_its_last_message_shows_then_the_next_step(world):
+    w = world(["y", "push"])
+    w.last_message = CLOSING
+    run(w)
+    # The closing line is left out: Claude has closed by then.
+    first = w.said.index(f"\n{export.LAST_MESSAGE}\n  Stopped: 0 channels read.")
+    assert w.said[first + 1].startswith("\nBack in diffdata export. The test run is done.")
+
+
+def test_after_a_stop_claudes_last_message_shows_above_the_stop(world):
+    w = world([""])
+    w.builds_test = False
+    w.last_message = CLOSING
+    assert run(w) == 1
+    shown = next(i for i, s in enumerate(w.said) if export.LAST_MESSAGE in s)
+    stop = w.said[shown + 1]
+    assert "didn't finish" in stop and "Claude's last message above says why" in stop
+
+
+def test_with_no_mark_nothing_more_is_shown(world):
+    w = world(["y", "push"])
+    run(w)
+    assert not any(export.LAST_MESSAGE in s for s in w.said)
+
+
+def test_claudes_last_message_is_shown_with_control_characters_as_question_marks():
+    assert export.shown_message("\n\nok\x1b[2J\tdone\n\nnext\x07\n\n") == [
+        "  ok?[2J done",
+        "",
+        "  next?",
+    ]
+
+
+def test_the_export_reads_claudes_last_message_from_the_mark(quick):
+    argv = [export.sys.executable, "-c", FAKE_CLAUDE, export.CLOSING_LINE]
+    assert export.start_claude(argv) == export.CLOSING_LINE
+    assert export.shown_message(f"Built.\n\n`{export.CLOSING_LINE}`") == ["  Built."]
+
+
+def test_must_refuse_163_1_no_mark_no_message_when_the_closing_line_didnt_match(
+    quick, export_folder
+):
+    # A question as Claude's last message: the hook leaves no mark, so nothing is printed.
+    script = FAKE_CLAUDE.replace("time.sleep(60)", "time.sleep(1)")
+    assert export.start_claude([export.sys.executable, "-c", script, "Shall I go on?"]) is None
+    payload = stop_payload("Which channel did you mean? Shall I go on?")
+    export.claude_finished(payload, under_export(export_folder))
+    assert export.read_mark(export_folder / export.DONE_NAME) is None
+    assert list(export_folder.iterdir()) == []
+
+
+def test_must_refuse_163_1_only_the_mark_is_read(quick, tmp_path):
+    # Anything else in the folder, or anywhere else, is never read: only the mark file.
+    script = (
+        "import os, time\n"
+        "folder = os.path.dirname(os.environ['DIFFDATA_EXPORT_DONE'])\n"
+        "open(os.path.join(folder, 'transcript'), 'w').write('private text')\n"
+        "time.sleep(0.5)\n"
+    )
+    assert export.start_claude([export.sys.executable, "-c", script]) is None
+    # With the mark there too, only the mark's text comes back.
+    marked = script.replace(
+        "time.sleep(0.5)", "open(os.environ['DIFFDATA_EXPORT_DONE'], 'w').write('Done.')"
+    )
+    assert export.start_claude([export.sys.executable, "-c", marked]) == "Done."
+
+
+def test_the_stop_hook_caps_the_message_it_writes(export_folder):
+    message = "x" * (export.MESSAGE_LIMIT + 50) + f"\n\n{export.CLOSING_LINE}"
+    export.claude_finished(stop_payload(message), under_export(export_folder))
+    written = export.read_mark(export_folder / export.DONE_NAME)
+    assert written is not None and len(written) == export.MESSAGE_LIMIT
+    assert written.endswith(export.CLOSING_LINE)  # the end is kept
+
+
+@pytest.mark.skipif(export.sys.platform == "win32", reason="POSIX only")
+def test_close_sends_sigkill_only_to_processes_still_running(quick, monkeypatch):
+    # #163, leftover (b): an ended process's number may be another process's by now.
+    monkeypatch.setattr(export, "CLOSE_SECONDS", 0.2)
+    monkeypatch.setattr(export, "descendants", lambda pid: [111111, 222222])
+    monkeypatch.setattr(export, "alive", lambda pid: pid == 222222)
+    sent = []
+    monkeypatch.setattr(export, "signal_pid", lambda pid, sig: sent.append((pid, sig)))
+    child = export.subprocess.Popen([export.sys.executable, "-c", "import time; time.sleep(60)"])
+    export.close(child)
+    assert child.poll() is not None
+    killed = [pid for pid, sig in sent if sig == export.signal.SIGKILL]
+    assert killed == [222222]

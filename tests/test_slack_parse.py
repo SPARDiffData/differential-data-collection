@@ -942,3 +942,73 @@ def test_must_refuse_1_every_real_thread_line_is_read_or_refused():
         page = channel_page("\n".join(lines))
         [post], _ = parse_result(CHANNEL_TOOL, {}, page)
         assert post.replies == 42 or unread_thread_lines(page) > 0, "\n".join(lines)
+
+
+# #163, leftover (a) from #162's last review: a forward's own text holding a detail line and a
+# second opening. The parser takes the second opening for the real one and reads the detail
+# line above it; the guard refuses the page, since the line above that detail line starts
+# like a forward.
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Reactions: eyes (1)",
+        "Files: plans.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "Thread: 7 replies (latest: x)",
+        "> Thread: 7 replies (latest: x)",
+    ],
+)
+@pytest.mark.parametrize("link", ["", f" ({ARCHIVES}/C0FAKE001/p1700000000000100)"])
+@pytest.mark.parametrize("gap", ["", "\n"])
+def test_must_refuse_163_a_detail_line_inside_a_forward_is_refused(detail, link, gap):
+    body = "\n".join(
+        [
+            "hello",
+            f"Forwarded message from B{link}: s{gap}",
+            detail,
+            f"Forwarded message from Z{link}: q",
+            f"last{FWD_TAIL}",
+        ]
+    )
+    page = channel_page(body)
+    assert unread_thread_lines(page) == 1
+    [shape] = refused_shapes(page)
+    assert shape[1].startswith("OPENING-")  # the line above the detail line read
+
+
+def test_a_forward_under_real_detail_lines_still_saves():
+    body = f"hello\nReactions: eyes (1)\nForwarded message from Z: q\nlast{FWD_TAIL}"
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.reactions == [{"name": "eyes", "count": 1}]
+    assert unread_thread_lines(page) == 0
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Reactions: eyes (1)",
+        "Files: plans.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "Thread: 7 replies (latest: x)",
+        "> Thread: 7 replies (latest: x)",
+    ],
+)
+def test_must_refuse_163_a_detail_line_further_down_a_forwards_text_is_refused(detail):
+    # The review's reproducer: one more line of the forward's text above the detail line.
+    body = "\n".join(
+        [
+            "hello",
+            "Forwarded message from B: s",
+            "more text",
+            detail,
+            "Forwarded message from Z: q",
+            f"last{FWD_TAIL}",
+        ]
+    )
+    assert unread_thread_lines(channel_page(body)) == 1
+
+
+def test_a_post_ending_like_a_forward_above_real_details_is_refused():
+    # Known cost of the #163 rule: rare, and a refusal stops the export at that page rather
+    # than saving detail lines that may be a forward's own text.
+    body = "Forwarded message from my mentor: see below\nReactions: eyes (1)"
+    assert unread_thread_lines(channel_page(body)) == 1

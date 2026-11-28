@@ -44,7 +44,8 @@ COMMANDS = {
         "ENG-1",
     ),
     "settings": (
-        "Show your settings from config.toml, and how to change them. Changes nothing.",
+        "Show your settings from config.toml, then ask whether to change them. Changes "
+        "nothing without your typed yes.",
         "ENG-1, CON-1",
     ),
     "admin": (
@@ -217,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         return producer_check.check()
     if args.command == "settings":
-        return producer_setup.show_settings()
+        return run_settings()
     if args.command == "admin":
         return run_admin(args)
     if args.command == "discover":
@@ -274,6 +275,24 @@ def run_setup(args: argparse.Namespace) -> int:
         return 1
     except (KeyboardInterrupt, EOFError):
         print("\ndiffdata setup: stopped. A config.toml is changed only after your last yes.")
+        return 130
+
+
+def run_settings() -> int:
+    """Show the settings; in a terminal a person types in, not a Claude Code shell, ask
+    whether to change them (#163): the change writes the person's opt-in, so only a person
+    typing may answer."""
+    person = review.in_terminal(sys.stdin, sys.stdout) and not history.run_by_claude()
+    try:
+        return producer_setup.settings_command(person)
+    except (producer_setup.SetupError, ConfigError, UnsafeDataDirError) as e:
+        print(f"diffdata settings: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"diffdata settings: stopped: {e}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\ndiffdata settings: stopped. A config.toml is changed only after your last yes.")
         return 130
 
 
