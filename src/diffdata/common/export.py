@@ -433,10 +433,11 @@ def write_mark(done: Path, message: str) -> None:
     temp = None
     try:
         handle, temp = tempfile.mkstemp(dir=done.parent, prefix=".mark-")
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
+        # errors="replace": a message Claude Code passes with a lone surrogate still writes.
+        with os.fdopen(handle, "w", encoding="utf-8", errors="replace", newline="\n") as file:
             file.write(message)
         os.replace(temp, done)
-    except OSError:
+    except (OSError, ValueError):  # the hook always ends with 0
         pass
     finally:
         if temp is not None:

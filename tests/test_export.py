@@ -1147,3 +1147,11 @@ def test_close_sends_sigkill_only_to_processes_still_running(quick, monkeypatch)
     assert child.poll() is not None
     killed = [pid for pid, sig in sent if sig == export.signal.SIGKILL]
     assert killed == [222222]
+
+
+def test_the_stop_hook_writes_a_message_with_a_lone_surrogate_and_returns_0(export_folder):
+    payload = b'{"hook_event_name": "Stop", "last_assistant_message": "Built \\ud800 3.\\n\\n'
+    payload += export.CLOSING_LINE.encode() + b'"}'
+    assert export.claude_finished(payload, under_export(export_folder)) == 0
+    written = export.read_mark(export_folder / export.DONE_NAME)
+    assert written is not None and written.startswith("Built ? 3.")

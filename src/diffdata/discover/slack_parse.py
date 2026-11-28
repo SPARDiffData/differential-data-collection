@@ -20,7 +20,8 @@ of text blocks holding JSON, whose `messages` field is that text. In detailed mo
   A post that forwards messages has one "Forwarded message from" line for each, after its
   detail lines (#124), or several when the forwarded text runs over several lines: from a
   line starting "Forwarded message from " down to a line ending " — use slack_read_thread
-  or slack_read_channel to read it in context" (#161). They stay part of the post's text.
+  or slack_read_channel to read it in context" (#161). In a post the connector quotes line by
+  line, they're quoted too (#163). They stay part of the post's text.
 
   slack_read_thread:
     === THREAD PARENT MESSAGE ===
@@ -326,12 +327,14 @@ def reply_count(meta: dict[str, str]) -> int:
 
 def forwarded_start(lines: list[str], end: int) -> int:
     """Where the forwarded entries at the very end of `lines[:end]` start: each is one whole
-    line in the FORWARDED shape, or, when its text runs over several lines, an opening line
-    down to a line ending like one (forward_opening()). Blank lines between them go with
-    them."""
+    line in the FORWARDED shape, quoted or not (#163), or, when its text runs over several
+    lines, an opening line down to a line ending like one (forward_opening()). Blank lines
+    between them go with them."""
     while end:
         line = lines[end - 1].rstrip()
-        if not line.strip() or FORWARDED.fullmatch(line):
+        # A whole one-line forward, quoted or not: the connector quotes every line of a post
+        # that's a quote itself, its forwards too (dry run 4, #163).
+        if not line.strip() or FORWARDED.fullmatch(unquoted(line)):
             end -= 1
         elif line.endswith(FORWARDED_END):
             start = forward_opening(lines, end - 1)
@@ -443,7 +446,21 @@ def thread_place_at(lines: list[str]) -> tuple[int | None, bool]:
     thread_passed = False
     while i:
         line = lines[i - 1].rstrip()
-        if (
+        if line.endswith(FORWARDED_END):
+            # First (#163): a line ending like a forward is one, even when it also starts like
+            # a forward or like a Files or Reactions line. Every opening above it is checked,
+            # since it may be the last line of a forward whose opening is higher up.
+            openings = [j for j in range(i - 2, -1, -1) if is_forward_opening(lines[j])]
+            for j in openings:
+                # Above each opening, past blank lines and lines read or passed as details:
+                # a Thread line there is checked even when the scan below resumes from the
+                # nearest opening and stops at the forward's own text (#162).
+                k = next((x for x in range(j - 1, -1, -1) if not passed_above(lines[x])), None)
+                if k is not None and (thread_detail(lines[k]) or thread_shaped(lines[k])):
+                    return k, thread_passed or thread_detail(lines[k])
+            # A one-line forward is its own: the scan goes on from the line above it.
+            i = openings[0] if openings and not is_forward_opening(line) else i - 1
+        elif (
             not line.strip()
             or FORWARDED.fullmatch(line)
             or DETAIL_START.match(unquoted(line))
@@ -455,16 +472,6 @@ def thread_place_at(lines: list[str]) -> tuple[int | None, bool]:
             i -= 1
         elif detail_line(line):
             i -= 1
-        elif line.endswith(FORWARDED_END):
-            openings = [j for j in range(i - 2, -1, -1) if is_forward_opening(lines[j])]
-            for j in openings:
-                # Above each opening, past blank lines and lines read or passed as details:
-                # a Thread line there is checked even when the scan below resumes from the
-                # nearest opening and stops at the forward's own text (#162).
-                k = next((x for x in range(j - 1, -1, -1) if not passed_above(lines[x])), None)
-                if k is not None and (thread_detail(lines[k]) or thread_shaped(lines[k])):
-                    return k, thread_passed or thread_detail(lines[k])
-            i = openings[0] if openings else i - 1
         else:
             return i - 1, thread_passed
     return None, thread_passed
@@ -511,7 +518,9 @@ def forward_above_details(lines: list[str]) -> int | None:
     message's lines, past blank lines, starts like a forward (is_forward_opening()), or, when
     forwarded entries follow those detail lines, any line above them does; else None.
     Then those detail lines may be a forward's own text, under a second opening the parser
-    took for the real one, so the page is refused rather than saved with them."""
+    took for the real one, so the page is refused rather than saved with them. Its known
+    cost: a post whose own text has a line starting "Forwarded message from" (its last line
+    above real detail lines, or any line when forwards follow them) is refused too."""
     text, meta, forwarded = split_tail(lines)
     if not meta or not text:
         return None

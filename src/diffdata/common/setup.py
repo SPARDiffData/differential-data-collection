@@ -1101,7 +1101,8 @@ def key_step(prompter: Prompter, folder: Path) -> None:
     if not key.exists() and not key.is_symlink():
         prompter.say(
             f"There's no store key at {key} yet. It comes in the team file: run "
-            "`uv run diffdata setup <team file>`. `diffdata push` won't run until it's there."
+            "`uv run diffdata setup <team file>` and answer y to put it in place. "
+            "`diffdata push` won't run until it's there."
         )
         return
     try:
