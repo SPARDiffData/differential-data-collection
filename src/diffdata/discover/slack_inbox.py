@@ -823,8 +823,9 @@ def check(config: Config, payload: bytes, now: datetime | None = None) -> int:
 
 def thread_refusal(response) -> str:
     """Why a channel read with an unread Thread line was refused, with the masked shape of
-    the lines at that place (#161): fixed words, "w" for a word, "9" for digits and
-    punctuation, never the text, so the project team can diagnose it from this alone."""
+    the lines at that place (#161): each line's tag, then fixed words, "w" for any other
+    word, "9" for a run of digits, and punctuation, never the text, so the project team can
+    diagnose it from this alone."""
     message = (
         'This channel read has a post whose thread line ("Thread: N replies") '
         "diffdata couldn't read, so it wasn't saved: the threads under it would be missed. "

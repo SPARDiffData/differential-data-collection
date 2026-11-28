@@ -654,8 +654,9 @@ def test_must_refuse_1_a_thread_line_above_a_quoted_forward_is_counted(forward):
     assert unread_thread_lines(page) == 1
 
 
-def test_a_forward_holding_another_forwards_opening_is_read_from_the_outer_opening():
-    # #161: the parser now takes the opening directly under the detail lines.
+def test_must_refuse_1_a_forward_holding_another_forwards_opening_is_counted():
+    # #162: the parser takes the nearest opening, so it stops inside the outer forward and
+    # leaves the Thread line unread; the guard refuses the page rather than guess.
     inner = (
         "Forwarded message from Bob Example "
         "(https://example.slack.com/archives/C00000001/p1790860000000200): inner"
@@ -663,8 +664,8 @@ def test_a_forward_holding_another_forwards_opening_is_read_from_the_outer_openi
     forward = f"{FORWARD_OPENING_LINE}\nmiddle\n{inner}\n{FORWARD_ENDING}"
     page = channel_page(f"Hi\n{THREAD_LINE}\n{forward}")
     [post], _ = parse_result(CHANNEL_TOOL, {}, page)
-    assert (post.replies, post.text) == (3, f"Hi\n{forward}")
-    assert unread_thread_lines(page) == 0
+    assert post.replies == 0 and THREAD_LINE in post.text
+    assert unread_thread_lines(page) == 1
 
 
 @pytest.mark.parametrize(
@@ -853,3 +854,91 @@ def test_mask_line_masks_any_letters_and_digits():
 
 def test_no_shape_when_nothing_is_refused():
     assert refused_shapes(channel_page("Hi\n> Thread: 3 replies (latest: x)")) == []
+
+
+# Fix round on #162: the adversarial review's reproducers.
+REAL_FORWARD = forward_from(
+    f"Forwarded message from Bob ({ARCHIVES}/C0FAKE001/p1700000000000100): a1", "a2"
+)
+
+
+def test_must_refuse_2_a_typed_thread_line_and_opening_above_a_real_forward_isnt_read():
+    # The post's own text: a typed Thread line and its own "Forwarded message from" line, then
+    # a real forward. Taking the opening under the "detail" line would read 7 replies.
+    body = f"hello\nThread: 7 replies (latest: x)\nForwarded message from me: hi\n{REAL_FORWARD}"
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert (post.replies, post.text) == (0, body)
+    assert unread_thread_lines(page) == 1  # refused, not saved with 7 replies
+
+
+def test_must_refuse_2_a_typed_files_line_above_its_own_opening_isnt_read():
+    body = "hello\nFiles: plans.pdf (ID: F0FAKE01, pdf, 3 KB)\nForwarded message from me\n"
+    body += REAL_FORWARD
+    [post], _ = parse_result(CHANNEL_TOOL, {}, channel_page(body))
+    assert (post.files, post.text) == ([], body)
+
+
+@pytest.mark.parametrize("link", ["", f" ({ARCHIVES}/C0FAKE001/p1700000000000100)"])
+def test_must_refuse_1_a_thread_line_above_details_and_a_nested_forward_is_counted(link):
+    body = "\n".join(
+        [
+            "hello",
+            "Thread: 42 replies (latest: r)",
+            "Reactions: ok (2)",
+            f"Forwarded message from B{link}: s",
+            "a1",
+            "Reactions: eyes (1)",
+            f"Forwarded message from Z{link}: q",
+            f"last{FWD_TAIL}",
+        ]
+    )
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.replies == 0
+    assert unread_thread_lines(page) == 1
+
+
+def test_must_refuse_1_every_real_thread_line_is_read_or_refused():
+    # A seeded random mix of a post's own text, its detail lines and forwards whose text holds
+    # look-alikes: a post with a real Thread line is always read with its count, or refused.
+    import random
+
+    own = [
+        "hello",
+        "Forwarded message from me: hi",
+        "> Forwarded message from me",
+        "Reactions: eyes (1)",
+        "Files: s.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "",
+        f"x{FWD_TAIL}",
+        "Thread: 7 replies",
+    ]
+    inside = [
+        "a1",
+        "Reactions: eyes (1)",
+        "Thread: 9 replies (latest: y)",
+        "Forwarded message from Z: q",
+        f"b{FWD_TAIL}",
+        "",
+        "Files: s.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "&gt; Forwarded message from k",
+    ]
+    openings = [
+        f"Forwarded message from B ({ARCHIVES}/C0FAKE001/p1700000000000100): s",
+        "Forwarded message from B: s",
+        "> Forwarded message from B (https://example.com/x?y=(1)): s",
+    ]
+    rng = random.Random(161)
+    for _ in range(3000):
+        lines = ["start", *rng.choices(own, k=rng.randint(0, 3))]
+        lines += ["> Thread: 42 replies (latest: r)", *rng.choice([[], ["Reactions: ok (2)"]])]
+        for _ in range(rng.randint(1, 2)):
+            if rng.random() < 0.3:
+                lines.append(forwarded())
+            else:
+                body = rng.choices(inside, k=rng.randint(0, 3))
+                lines += [rng.choice(openings), *body, f"last{FWD_TAIL}"]
+        page = channel_page("\n".join(lines))
+        [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+        assert post.replies == 42 or unread_thread_lines(page) > 0, "\n".join(lines)

@@ -849,6 +849,11 @@ def test_the_closing_lines_are_the_ones_slack_export_writes():
         "Type /exit to go back to diffdata export. Or tell me what to do next?",
         "Should I read the next page?",
         "",
+        # A question, then the closing line: #162 leaves no mark.
+        "Built 3 channels. Shall I read the canvases too?\n\nType /exit to go back to diffdata "
+        "export.",
+        "Done.\nType /exit to go back to diffdata export.",  # not its own paragraph
+        "Type /exit to go back to diffdata export.\nType /exit to go back to diffdata export.",
     ],
 )
 def test_must_refuse_4_the_stop_hook_does_nothing_while_claude_waits_for_the_person(
@@ -930,14 +935,15 @@ def test_the_cli_step_runs_the_stop_hook(monkeypatch, export_folder):
     assert seen == [b"{}"]
 
 
-def test_the_stop_hook_is_in_the_repos_settings_and_never_blocks():
+def test_the_stop_hook_is_only_in_slack_exports_frontmatter_and_never_blocks():
+    # #162: scoped to sessions that ran /slack-export, not every session in the repo.
     settings = json.loads((Path(export.REPO) / ".claude" / "settings.json").read_text("utf-8"))
-    [entry] = settings["hooks"]["Stop"]
-    [hook] = entry["hooks"]
-    assert hook["command"] == "uv"
-    assert hook["args"][-3:] == ["discover", "slack", "finished"]
-    assert not any(a.startswith("--dangerously") or "permission" in a for a in hook["args"])
-    assert set(settings["hooks"]) == {"Stop"}
+    assert "hooks" not in settings
+    body = (Path(export.REPO) / ".claude" / "commands" / "slack-export.md").read_text("utf-8")
+    frontmatter = body.split("\n---\n", 1)[0]
+    stop = frontmatter[frontmatter.index("\n  Stop:\n") :]
+    assert '"diffdata", "discover", "slack", "finished"]' in stop
+    assert "onFailure" not in stop and "--dangerously" not in stop and "permission" not in stop
 
 
 # A real child process stands in for Claude Code: it reads DIFFDATA_EXPORT_DONE as the hook
@@ -999,3 +1005,46 @@ def test_ctrl_c_while_claude_runs_closes_it_too(quick, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         export.start_claude([export.sys.executable, "-c", "import time; time.sleep(60)"])
     assert closed and closed[0].poll() is not None
+
+
+# Fix round on #162: on macOS and Linux, what Claude Code started is closed too.
+PARENT_WITH_CHILD = (
+    "import subprocess, sys, time\n"
+    "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+    "open(sys.argv[1], 'w').write(str(kid.pid))\n"
+    "time.sleep(60)\n"
+)
+
+
+@pytest.mark.skipif(export.sys.platform == "win32", reason="taskkill /T covers it on Windows")
+def test_close_ends_the_processes_claude_started_too(quick, tmp_path):
+    if shutil.which("pgrep") is None:
+        pytest.skip("no pgrep here")
+    note = tmp_path / "kid.txt"
+    child = export.subprocess.Popen([export.sys.executable, "-c", PARENT_WITH_CHILD, str(note)])
+    try:
+        for _ in range(200):
+            if note.exists() and note.read_text():
+                break
+            export.time.sleep(0.05)
+        kid = int(note.read_text())
+        export.close(child)
+        assert child.poll() is not None
+        for _ in range(100):
+            if not export.alive(kid):
+                break
+            export.time.sleep(0.05)
+        assert not export.alive(kid)
+    finally:
+        child.kill()
+
+
+@pytest.mark.skipif(export.sys.platform == "win32", reason="POSIX only")
+def test_a_process_that_survives_the_kill_says_what_to_do(quick, monkeypatch, capsys):
+    monkeypatch.setattr(export, "CLOSE_SECONDS", 0.2)
+    monkeypatch.setattr(export, "descendants", lambda pid: [999999])
+    monkeypatch.setattr(export, "alive", lambda pid: True)
+    child = export.subprocess.Popen([export.sys.executable, "-c", "import time; time.sleep(60)"])
+    export.close(child)
+    assert child.poll() is not None
+    assert export.STILL_RUNNING in capsys.readouterr().out

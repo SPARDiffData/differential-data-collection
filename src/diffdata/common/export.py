@@ -16,8 +16,9 @@ Claude Code opens interactively, with only the slash command as its prompt, in t
 folder, so the repo's rules, hooks and deny list apply. Its environment also has
 DIFFDATA_EXPORT=1, which changes only what /slack-export says last: `discover slack channels`
 tells it, and it then ends with the line to type to come back here instead of commands to run
-(#159). When Claude ends its turn with that line, the repo's Stop hook (`discover slack
-finished`, claude_finished() here) leaves a mark in a folder this export made for that one
+(#159). When Claude ends its turn with that line, /slack-export's Stop hook (`discover slack
+finished`, claude_finished() here, in the command's frontmatter, so only in a session that
+ran it) leaves a mark in a folder this export made for that one
 Claude Code, and the export closes it (#161). The hook does nothing without DIFFDATA_EXPORT,
 or when Claude's last line is anything else, such as a question; Claude Code doesn't run Stop
 hooks while it waits on a permission prompt. If the mark never comes (an older Claude Code
@@ -201,11 +202,18 @@ def wait_or_close(child: subprocess.Popen, done: Path) -> bool:
             return True
 
 
+STILL_RUNNING = (
+    "Part of Claude Code may still be running in this window. If it stops responding, press "
+    "Ctrl+C or close the window, then run uv run diffdata export again."
+)
+
+
 def close(child: subprocess.Popen) -> None:
-    """End the Claude Code this started. On macOS and Linux, SIGTERM first, so it can put
-    the terminal back; on Windows, which has no such signal for a console program, taskkill
-    ends it with any process it started (a claude.cmd's node, say). Killed if it's still
-    running after CLOSE_SECONDS."""
+    """End the Claude Code this started. On macOS and Linux, SIGTERM first, to it and to the
+    processes it started (found with pgrep before the signal, #162), so it can put the
+    terminal back; then SIGKILL to any still running after CLOSE_SECONDS. If any survive
+    that, one line says what to do. On Windows, which has no such signal for a console
+    program, taskkill ends it with any process it started (a claude.cmd's node, say)."""
     if child.poll() is not None:
         return
     if sys.platform == "win32":
@@ -215,13 +223,79 @@ def close(child: subprocess.Popen) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    else:
-        child.send_signal(signal.SIGTERM)
+        try:
+            child.wait(timeout=CLOSE_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        return
+    family = descendants(child.pid)
+    child.send_signal(signal.SIGTERM)
+    for pid in family:
+        signal_pid(pid, signal.SIGTERM)
     try:
         child.wait(timeout=CLOSE_SECONDS)
     except subprocess.TimeoutExpired:
         child.kill()
         child.wait()
+    deadline = time.monotonic() + CLOSE_SECONDS
+    while any(alive(pid) for pid in family) and time.monotonic() < deadline:
+        time.sleep(POLL_SECONDS)
+    for pid in family:
+        signal_pid(pid, signal.SIGKILL)
+    time.sleep(min(POLL_SECONDS, 0.5) if family else 0)
+    if any(alive(pid) for pid in family):
+        print(STILL_RUNNING)
+
+
+def descendants(pid: int, limit: int = 200) -> list[int]:
+    """The processes `pid` started, and theirs, from `pgrep -P` (macOS and Linux). Empty if
+    pgrep isn't there."""
+    found: list[int] = []
+    queue = [pid]
+    while queue and len(found) < limit:
+        try:
+            out = subprocess.run(
+                ["pgrep", "-P", str(queue.pop())],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return found
+        children = [int(x) for x in out.split() if x.isdigit() and int(x) not in found]
+        found += children
+        queue += children
+    return found
+
+
+def signal_pid(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except OSError:  # gone already, or not ours
+        pass
+
+
+def alive(pid: int) -> bool:
+    """Whether a process is still running (a zombie waiting to be reaped counts as gone)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    try:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(state) and not state.startswith("Z")
 
 
 def terminal_state():
@@ -272,13 +346,13 @@ def restore_terminal(saved) -> None:
 
 def claude_finished(payload: bytes, environ=None) -> int:
     """The Stop hook (#161, must-refuse 4). Claude Code runs it each time Claude ends its
-    turn, in any session in this repo; it never runs while Claude waits on a permission
-    prompt. It leaves the mark only when all of these hold, and otherwise does nothing:
-    DIFFDATA_EXPORT is set, so `diffdata export` started this Claude Code; DONE_ENV names a
-    DONE_NAME file in a folder the export made; and Claude's last line is the export's closing
-    line, which /slack-export writes only once it's done or stopped, never with a question.
-    It never closes anything itself: the export closes only the process it started. Always 0,
-    so it can't stop Claude."""
+    turn, in a session that ran /slack-export (its frontmatter registers it for the rest of
+    the session); it never runs while Claude waits on a permission prompt. It leaves the
+    mark only when all of these hold, and otherwise does nothing: DIFFDATA_EXPORT is set, so
+    `diffdata export` started this Claude Code; DONE_ENV names a DONE_NAME file in a folder
+    the export made; and Claude's message ends as /slack-export ends it once it's done or
+    stopped (finished_message()), never with a question. It never closes anything itself:
+    the export closes only the process it started. Always 0, so it can't stop Claude."""
     environ = os.environ if environ is None else environ
     if environ.get(EXPORT_ENV) != "1":
         return 0
@@ -294,14 +368,31 @@ def claude_finished(payload: bytes, environ=None) -> int:
     message = hook.get("last_assistant_message")
     if not isinstance(message, str):
         return 0
-    lines = [line.strip() for line in message.splitlines() if line.strip()]
-    if not lines or lines[-1].strip("`*_ ") not in CLOSING_LINES:
+    if not finished_message(message):
         return 0
     try:
         done.touch(exist_ok=True)
     except OSError:
         pass
     return 0
+
+
+def finished_message(message: str) -> bool:
+    """Whether Claude's last message ends as /slack-export ends it once it's done or stopped:
+    the closing line as the last paragraph, on its own, with no question mark in the
+    paragraph above it (#162), so a question followed by the closing line leaves no mark."""
+    paragraphs: list[list[str]] = [[]]
+    for line in message.splitlines():
+        if line.strip():
+            paragraphs[-1].append(line.strip())
+        elif paragraphs[-1]:
+            paragraphs.append([])
+    paragraphs = [p for p in paragraphs if p]
+    if not paragraphs or len(paragraphs[-1]) != 1:
+        return False
+    if paragraphs[-1][0].strip("`*_ ") not in CLOSING_LINES:
+        return False
+    return len(paragraphs) == 1 or not any("?" in line for line in paragraphs[-2])
 
 
 def done_path(value) -> Path | None:

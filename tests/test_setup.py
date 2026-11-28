@@ -1772,27 +1772,59 @@ def test_must_refuse_25_n_writes_no(home):
     assert written_send(home) == "no"
 
 
-@pytest.mark.parametrize(("saved", "shown"), [("yes", "[Y/n]"), ("no", "[y/N]")])
-def test_must_refuse_26_a_rerun_shows_the_value_and_enter_keeps_it(home, saved, shown):
+def saved_send(home, value: str) -> Path:
+    """The existing config, with send_not_approved's TOML value replaced by `value`."""
     path = existing(home)  # send_not_approved = "yes"
+    text = path.read_text(encoding="utf-8")
     path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            'send_not_approved = "yes"', f'send_not_approved = "{saved}"'
-        ),
+        text.replace('send_not_approved = "yes"', f"send_not_approved = {value}"),
         encoding="utf-8",
     )
+    return path
+
+
+def test_must_refuse_26_a_rerun_shows_yes_and_enter_keeps_it(home):
+    path = saved_send(home, '"yes"')
     old = tomllib.loads(path.read_text(encoding="utf-8"))
     code, script = run(home, *CHANGE, team=None, not_approved=("maybe", ""))
     assert code == 0
-    assert f"Your config.toml says: {saved}." in script.text
-    assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} {shown}") == 2
+    assert "Your config.toml says: yes." in script.text
+    assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} [Y/n]") == 2
     new = tomllib.loads(path.read_text(encoding="utf-8"))
-    assert new["store"]["send_not_approved"] == saved
+    assert new["store"]["send_not_approved"] == "yes"
     for table in ("local",):
         assert new[table] == old[table]
     assert {k: v for k, v in new["sources"].items() if k != "slack_channels"} == {
         k: v for k, v in old["sources"].items() if k != "slack_channels"
     }
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [('"no"', "no"), ('"No"', "No"), ('"n"', "n"), ("false", "False"), ('""', ""),
+     ('"YES"', "YES"), ("true", "True")],
+)  # fmt: skip
+def test_must_refuse_25_any_saved_value_but_yes_has_no_default(home, value, shown):
+    # #162: Enter means yes only with no answer yet or an exact "yes": a saved "No", "n",
+    # false or "" needs a typed y or n, so Enter never turns it into yes.
+    saved_send(home, value)
+    code, script = run(home, *CHANGE, team=None, not_approved=("", "", "n"))
+    assert code == 0
+    assert f"Your config.toml says: {shown}." in script.text
+    assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} [y/n]") == 3
+    assert script.text.count("Please type y or n.") == 2
+    assert written_send(home) == "no"
+
+
+def test_must_refuse_25_with_no_saved_value_enter_means_yes(home):
+    path = existing(home)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace('send_not_approved = "yes"\n', ""),
+        encoding="utf-8",
+    )
+    code, script = run(home, *CHANGE, team=None, not_approved=("",))
+    assert code == 0 and "Your config.toml says" not in script.text
+    assert written_send(home) == "yes"
 
 
 def test_must_refuse_26_a_rerun_n_changes_only_that_key(home):
@@ -2105,7 +2137,7 @@ def test_settings_shows_each_setting_and_how_to_change_them(home, capsys):
         "Channels:         old-channel, C00000002 (a channel ID)",
         "old-channel: none (everyone agreed directly)",
         "C00000002 (a channel ID): the notice posted",
-        "Workspace:        https://example.slack.com",
+        "Workspace:        example.slack.com",
         "bucket example-bucket, folder team-a (the project code), project example-project",
         "Producer handle:  saved-handle-1 (a pseudonym)",
         "Not approved:     send yes",
@@ -2115,7 +2147,7 @@ def test_settings_shows_each_setting_and_how_to_change_them(home, capsys):
     ):
         assert shown in out, shown
     # Counts and times only: no opted-out ID, canvas, doc or notice link.
-    for private in ("U00000001", "W00000002", "F00000001", "1AbCdEf", "/archives/"):
+    for private in ("U00000001", "W00000002", "F00000001", "1AbCdEf", "/archives/", "://"):
         assert private not in out
     assert path.read_bytes() == before  # it only reads
 
@@ -2132,3 +2164,55 @@ def test_settings_with_a_config_that_isnt_toml_says_so(home, capsys):
     assert cli.main(["settings"]) == 1
     out = capsys.readouterr().out
     assert "can't be read as TOML" in out and setup.NOTHING_WRITTEN not in out
+
+
+SETTINGS_ODD = """\
+[sources]
+slack_channels = ["https://example.slack.com/archives/C00000004", "#Old-Channel", "a b", 7]
+slack_workspace_url = "https://example.slack.com"
+slack_notices."https://example.slack.com/archives/C00000004" = "{notice}"
+slack_notices.old-channel = "none"
+slack_opted_out = "U00000001"
+
+[local]
+data_dir = 5
+
+[store]
+bucket = "https://example.com/not-a-bucket"
+folder = true
+project = ["example-project"]
+producer = ""
+send_not_approved = false
+"""
+
+
+def test_settings_never_prints_a_link_and_shows_odd_values_sanely(home, capsys):
+    path = settings(home)
+    path.parent.mkdir(parents=True)
+    notice = "https://example.slack.com/archives/C00000004/p1790900000000000"
+    path.write_text(SETTINGS_ODD.format(notice=notice), encoding="utf-8")
+    assert cli.main(["settings"]) == 0
+    out = capsys.readouterr().out
+    assert "://" not in out and "/archives/" not in out and "example.com" not in out
+    assert "Channels:         C00000004 (a channel ID), old-channel, an entry setup can't" in out
+    # A notice keyed by the channel's link is found for the channel listed by its link.
+    assert "C00000004 (a channel ID): the notice posted" in out
+    assert "old-channel: none (everyone agreed directly)" in out
+    assert "Data folder:      5" in out
+    assert "bucket a link (not shown), folder true (the project code), project a value" in out
+    assert "Producer handle:  not set" in out
+    assert "Not approved:     send false" in out
+    assert "? opted-out people" in out and "U00000001" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['[sources]\nslack_channels = "general"\n', "sources = 3\n", "[store\n"],
+)
+def test_settings_with_bad_types_says_what_to_fix_without_a_traceback(home, capsys, text):
+    path = settings(home)
+    path.parent.mkdir(parents=True)
+    path.write_text(text, encoding="utf-8")
+    assert cli.main(["settings"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("diffdata settings: ") and "Traceback" not in out

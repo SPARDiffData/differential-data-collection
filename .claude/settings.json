@@ -98,27 +98,5 @@
       "mcp__claude_ai_Google_Calendar__*respond*",
       "mcp__claude_ai_Google_Calendar__*move*"
     ]
-  },
-  "hooks": {
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "uv",
-            "args": [
-              "run",
-              "--directory",
-              "${CLAUDE_PROJECT_DIR}",
-              "diffdata",
-              "discover",
-              "slack",
-              "finished"
-            ],
-            "timeout": 30
-          }
-        ]
-      }
-    ]
   }
 }

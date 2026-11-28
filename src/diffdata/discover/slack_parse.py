@@ -335,18 +335,14 @@ def forwarded_start(lines: list[str], end: int) -> int:
 
 def forward_opening(lines: list[str], ending: int) -> int | None:
     """The opening line of the forward whose last line is `lines[ending]`, or None. As the
-    guard reads one (#161): a line above the ending that starts "Forwarded message from ",
-    quoted or not, whatever its link looks like. A forward's text can hold another forward's
-    opening line, so of the openings above, the one directly under the detail lines wins:
-    the line above it, past blank lines, is a detail line. Otherwise the nearest. A line that
-    only starts like a forward, with no ending line below it, is never an opening, so it can't
-    move a Thread line out of a post's text (must-refuse 2)."""
-    openings = [i for i in range(ending - 1, -1, -1) if is_forward_opening(lines[i])]
-    for i in openings:
-        above = next((x for x in reversed(lines[:i]) if x.strip()), None)
-        if above is not None and detail_line(above):
-            return i
-    return openings[0] if openings else None
+    guard reads one (#161): the nearest line above the ending that starts "Forwarded message
+    from ", quoted or not, whatever its link looks like. A forward's text can hold another
+    forward's opening line; then the scan stops inside the outer forward, the Thread line
+    above it stays unread, and the guard refuses the page rather than the parser guessing
+    which opening is the real one. A line that only starts like a forward, with no ending
+    line below it, is never an opening, so it can't move a Thread line out of a post's text
+    (must-refuse 2)."""
+    return next((i for i in range(ending - 1, -1, -1) if is_forward_opening(lines[i])), None)
 
 
 def split_tail(lines: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
@@ -452,13 +448,27 @@ def thread_place_at(lines: list[str]) -> tuple[int | None, bool]:
         elif line.endswith(FORWARDED_END):
             openings = [j for j in range(i - 2, -1, -1) if is_forward_opening(lines[j])]
             for j in openings:
-                k = next((x for x in range(j - 1, -1, -1) if lines[x].strip()), None)
+                # Above each opening, past blank lines and lines read or passed as details:
+                # a Thread line there is checked even when the scan below resumes from the
+                # nearest opening and stops at the forward's own text (#162).
+                k = next((x for x in range(j - 1, -1, -1) if not passed_above(lines[x])), None)
                 if k is not None and (thread_detail(lines[k]) or thread_shaped(lines[k])):
                     return k, thread_passed or thread_detail(lines[k])
             i = openings[0] if openings else i - 1
         else:
             return i - 1, thread_passed
     return None, thread_passed
+
+
+def passed_above(line: str) -> bool:
+    """For the guard, above a forward's opening: a blank line, or a detail line other than a
+    Thread one, in the parser's shape or starting like one (DETAIL_START)."""
+    line = line.rstrip()
+    if not line.strip():
+        return True
+    if thread_detail(line):
+        return False
+    return bool(detail_line(line) or DETAIL_START.match(unquoted(line)))
 
 
 def unread_parts(tool_response) -> list[list[str]]:

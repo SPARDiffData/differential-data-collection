@@ -89,8 +89,8 @@ config.example.toml copy to ~/.diffdata/config.toml, outside the repo, and fill 
 .claude/commands/plan-issue.md     /plan-issue, an optional planning step before coding
 .claude/commands/review-pr.md      /review-pr, the independent PR review
 .claude/agents/pr-reviewer.md      the review agent: runs /review-pr in its own context, with no file-editing tools
-.claude/commands/slack-export.md   /slack-export, reads Slack channels and canvases through the connector (DIS-1, COL-2)
-.claude/settings.json              denies every Slack and Google write tool in this repo; its Stop hook tells `diffdata export` Claude has finished (#161)
+.claude/commands/slack-export.md   /slack-export, reads Slack channels and canvases through the connector (DIS-1, COL-2); its Stop hook tells `diffdata export` Claude has finished (#161)
+.claude/settings.json              denies every Slack and Google write tool in this repo
 .github/            PR template, Issue template, CI workflow
 AGENTS.md           points other AI agents, such as Codex, to these rules
 ```

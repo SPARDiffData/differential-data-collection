@@ -84,11 +84,12 @@ Each channel's notice link (revision 6, approved on 2026-11-25), after the chann
 send_not_approved (#150, item 5, approved on 2026-11-26), asked on every run that writes.
 25 to 27 here are #150's must-refuse 1 to 3, with 25 and 26 as #161 changed them (approved on
 2026-11-28: Enter takes y, with one plain sentence on what it means):
-  25  to write "yes" unless it's typed, or Enter on a first run, or Enter when config.toml
-      says yes already; any other answer asks again; the answer is on the summary screen
-      before the write, which still needs its typed y (16)
-  26  to change an existing value without a typed answer: a re-run shows it, and Enter
-      keeps it; nothing else changes with it
+  25  to write "yes" unless it's typed, or Enter when there's no answer yet, or Enter when
+      the value shown is exactly "yes"; any other value ("no", "No", false, "") gets no
+      default, and any other answer asks again; the answer is on the summary screen before
+      the write, which still needs its typed y (16)
+  26  to change an existing value without a typed answer: a re-run shows it; Enter keeps
+      only "yes", and anything else needs a typed y or n; nothing else changes with it
   27  to write anything but "yes" or "no"
 """
 
@@ -976,24 +977,27 @@ def with_answers(
 
 def not_approved_step(prompter: Prompter, store: dict, written: bool = True) -> str:
     """send_not_approved (#150, item 5; must-refuse 25 to 27, as #161 changed them). Enter
-    takes y on a first run; on a re-run it keeps the value shown. y, yes, n and no are the
-    other answers: anything else asks again. Only "yes" or "no" is ever returned."""
+    means yes only when there's no answer yet, or the one shown is exactly "yes". Any other
+    value shown ("no", "No", false, "") gets no default: only a typed y or n answers. y, yes,
+    n and no are always answers; anything else asks again. Only "yes" or "no" is returned."""
     prompter.say(NOT_APPROVED_HELP)
+    present = "send_not_approved" in store
     current = store.get("send_not_approved")
-    if current is not None:
+    if present:
         where = "Your config.toml says" if written else "You answered"
         prompter.say(f"{where}: {printable(str(current))}.")
-    enter = current if current in ("yes", "no") else "yes"
-    shown = "[Y/n]" if enter == "yes" else "[y/N]"
+    enter = not present or (isinstance(current, str) and current == "yes")
+    shown = "[Y/n]" if enter else "[y/n]"
+    again = "Please type y or n, or press Enter for y." if enter else "Please type y or n."
     while True:
         answer = prompter.ask(f"{NOT_APPROVED_QUESTION} {shown} ").strip().lower()
-        if not answer:
-            return enter
+        if not answer and enter:
+            return "yes"
         if answer in ("y", "yes"):
             return "yes"
         if answer in ("n", "no"):
             return "no"
-        prompter.say("Please type y or n, or press Enter for " + enter[0] + ".")
+        prompter.say(again)
 
 
 def quick_step(
@@ -1360,54 +1364,90 @@ SETTINGS_BY_HAND = (
 )
 
 
+UNREADABLE = "a value setup can't read (fix it in config.toml)"
+
+
+def settings_value(value) -> str:
+    """One setting as `diffdata settings` shows it: text as it is, true or false, a number;
+    anything else, or anything holding a link, as a note instead (#162)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return str(value)
+    if not isinstance(value, str):
+        return UNREADABLE
+    if not value:
+        return "not set"
+    if "://" in value or "www." in value.lower():
+        return "a link (not shown)"
+    return printable(value)
+
+
+def settings_channel(entry) -> str | None:
+    """A listed channel's ID (from its ID or link) or its name, or None if it's neither."""
+    if not isinstance(entry, str):
+        return None
+    found = channel_id(entry)
+    if found:
+        return found
+    name = channel_name(entry)
+    return name if CHANNEL_NAME.fullmatch(name) else None
+
+
 def show_settings(say: Callable[[str], None] = print) -> int:
     """`diffdata settings` (#161): config.toml's settings, as setup's summary shows them, and
-    how to change them. It only reads. Notices show as their time, never their link, and
-    opted-out people, canvases and Google Docs as counts."""
+    how to change them. It only reads, and never prints a link (#162): channels as their ID
+    or name, notices as their time, the workspace as its address's name, and opted-out
+    people, canvases and Google Docs as counts."""
     here = Path.cwd() / config_module.CONFIG_NAME
     if not config_module.user_config_file().is_file() and not here.is_file():
         say("There's no config.toml yet. Run `uv run diffdata setup <team file>` to make one.")
         return 1
     try:
         path = config_module.find_config()
-    except ConfigError as e:
-        say(f"diffdata settings: {e}")
-        return 1
-    try:
         raw = read_raw(path)
-    except SetupError as e:
-        say(f"diffdata settings: {e}".replace(f" {NOTHING_WRITTEN}", ""))
+    except (ConfigError, SetupError) as e:
+        say(f"diffdata settings: {str(e).replace(f' {NOTHING_WRITTEN}', '')}")
         return 1
-    sources = raw.get("sources", {})
-    store = raw.get("store", {})
-    local = raw.get("local", {})
-    space = str(sources.get("slack_workspace_url", ""))
-    channels = [str(e) for e in sources.get("slack_channels", []) or []]
+    sources, local, store = (raw.get(key, {}) for key in ("sources", "local", "store"))
+    listed = sources.get("slack_channels", [])
+    if not isinstance(listed, list):
+        say(
+            f"diffdata settings: slack_channels in {printable(path)} isn't a list. Fix it, or "
+            "run `uv run diffdata setup` again."
+        )
+        return 1
     table = sources.get(NOTICES_KEY, {})
     table = table if isinstance(table, dict) else {}
+    table = {k: v for k, v in table.items() if isinstance(k, str)}
+    space = sources.get("slack_workspace_url", "")
+    if isinstance(space, str) and WORKSPACE_URL.fullmatch(space.strip()):
+        workspace = space.strip().removeprefix("https://")
+    else:
+        workspace, space = ("not set" if space in ("", None) else UNREADABLE), ""
 
-    def text(value) -> str:
-        return printable(str(value)) if value not in (None, "") else "not set"
-
-    def count(key: str) -> int:
+    def count(key: str) -> str:
         value = sources.get(key, [])
-        return len(value) if isinstance(value, list) else 0
+        return str(len(value)) if isinstance(value, list) else "?"
 
+    channels = [settings_channel(e) for e in listed]
     say(f"Your settings, from {printable(path)}:")
-    say(f"  Channels:         {', '.join(shown_channel(e) for e in channels) or 'none'}")
-    for number, entry in enumerate(channels):
+    shown = [shown_channel(c) if c else "an entry setup can't read" for c in channels]
+    say(f"  Channels:         {', '.join(shown) or 'none'}")
+    for number, entry in enumerate(c for c in channels if c):
         found = old_notice(table, entry)
         label = "  Notices:         " if number == 0 else "                   "
         notice = describe_notice(found[1], space) if found else NOT_ADDED
         say(f"{label} {shown_channel(entry)}: {notice}")
-    say(f"  Workspace:        {text(space)}")
-    say(f"  Data folder:      {text(local.get('data_dir'))}")
+    say(f"  Workspace:        {workspace}")
+    say(f"  Data folder:      {settings_value(local.get('data_dir', ''))}")
     say(
-        f"  Team values:      bucket {text(store.get('bucket'))}, folder "
-        f"{text(store.get('folder'))} (the project code), project {text(store.get('project'))}"
+        f"  Team values:      bucket {settings_value(store.get('bucket', ''))}, folder "
+        f"{settings_value(store.get('folder', ''))} (the project code), project "
+        f"{settings_value(store.get('project', ''))}"
     )
-    say(f"  Producer handle:  {text(store.get('producer'))} (a pseudonym)")
-    say(f"  Not approved:     send {text(store.get('send_not_approved'))}")
+    say(f"  Producer handle:  {settings_value(store.get('producer', ''))} (a pseudonym)")
+    say(f"  Not approved:     send {settings_value(store.get('send_not_approved', ''))}")
     say(
         f"  Also:             {count('slack_opted_out')} opted-out people, "
         f"{count('slack_canvases')} canvases, {count('google_docs')} Google Docs listed"
