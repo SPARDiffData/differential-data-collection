@@ -82,11 +82,13 @@ Each channel's notice link (revision 6, approved on 2026-11-25), after the chann
       summary screen before the yes
 
 send_not_approved (#150, item 5, approved on 2026-11-26), asked on every run that writes.
-25 to 27 here are #150's must-refuse 1 to 3:
-  25  to write "yes" without a typed y: Enter alone, or any other answer, asks again; the
-      answer is on the summary screen before the write
-  26  to keep or change an existing value without a typed answer: a re-run shows it and still
-      asks for y or n; nothing else changes with it
+25 to 27 here are #150's must-refuse 1 to 3, with 25 and 26 as #161 changed them (approved on
+2026-11-28: Enter takes y, with one plain sentence on what it means):
+  25  to write "yes" unless it's typed, or Enter on a first run, or Enter when config.toml
+      says yes already; any other answer asks again; the answer is on the summary screen
+      before the write, which still needs its typed y (16)
+  26  to change an existing value without a typed answer: a re-run shows it, and Enter
+      keeps it; nothing else changes with it
   27  to write anything but "yes" or "no"
 """
 
@@ -147,14 +149,18 @@ CHANNELS_HELP = (
     "If everyone in a channel agreed directly and there's no notice, paste the channel's link "
     "or type its name instead. Separate them with commas."
 )
-NOTICE_HELP = "Notice link for {channel}: paste the pinned notice's link (its menu, Copy link),"
-NOTICE_QUESTION = "type none if everyone in it agreed directly, or press Enter to {enter}: "
+NOTICE_HELP = (
+    "Notice link for {channel}: paste the link of the notice you pinned in it (its menu, Copy "
+    "link). Its time starts the 7 days. If everyone in it agreed directly and there's no "
+    "notice, type none."
+)
+NOTICE_QUESTION = (
+    "Paste the link, type none if everyone agreed directly, or press Enter to {enter}: "
+)
 NOT_ADDED = "not added yet"
 NOT_APPROVED_HELP = (
-    "Copies not approved for release: every scrubbed copy is marked not approved for now, "
-    "because names of people who aren't in the people list aren't checked yet. With y, push "
-    "sends them to the not-approved part of your team's folder, which is never given to "
-    "consumers. With n, push sends none of them, so it sends nothing for now."
+    'Every copy is "not approved for release" for now, and with y push sends it to a private '
+    "part of your team's folder that's never given to consumers (with n, push sends nothing)."
 )
 NOT_APPROVED_QUESTION = "Send copies not approved for release?"
 NONE_SHOWN = "none (everyone agreed directly)"
@@ -969,13 +975,25 @@ def with_answers(
 
 
 def not_approved_step(prompter: Prompter, store: dict, written: bool = True) -> str:
-    """send_not_approved, asked with an explicit y or n (#150, item 5; must-refuse 25 to 27).
-    Enter alone asks again, on a re-run too: the current value is shown, never kept by itself."""
+    """send_not_approved (#150, item 5; must-refuse 25 to 27, as #161 changed them). Enter
+    takes y on a first run; on a re-run it keeps the value shown. y, yes, n and no are the
+    other answers: anything else asks again. Only "yes" or "no" is ever returned."""
     prompter.say(NOT_APPROVED_HELP)
-    if "send_not_approved" in store:
+    current = store.get("send_not_approved")
+    if current is not None:
         where = "Your config.toml says" if written else "You answered"
-        prompter.say(f"{where}: {printable(str(store['send_not_approved']))}.")
-    return "yes" if prompter.yes(NOT_APPROVED_QUESTION) else "no"
+        prompter.say(f"{where}: {printable(str(current))}.")
+    enter = current if current in ("yes", "no") else "yes"
+    shown = "[Y/n]" if enter == "yes" else "[y/N]"
+    while True:
+        answer = prompter.ask(f"{NOT_APPROVED_QUESTION} {shown} ").strip().lower()
+        if not answer:
+            return enter
+        if answer in ("y", "yes"):
+            return "yes"
+        if answer in ("n", "no"):
+            return "no"
+        prompter.say("Please type y or n, or press Enter for " + enter[0] + ".")
 
 
 def quick_step(
@@ -1321,18 +1339,82 @@ def show_summary(
         f"code), project {store['project']}"
     )
     if team is not None:
-        parts = "a store key" + (" and a Google client file" if team.google_client else "")
-        prompter.say(
-            f"                    (from the team file {printable(team.path)}, "
-            f"which also holds {parts})"
-        )
+        prompter.say(f"                    from the team file {printable(team.path)}")
     prompter.say(f"  Producer handle:  {store['producer']} (a pseudonym)")
     sent = (
-        "yes: sent to the not-approved part of your team's folder, never given to consumers"
+        "yes, to the part never given to consumers"
         if store.get("send_not_approved") == "yes"
-        else "no: push sends none of them"
+        else "no, push sends none"
     )
     prompter.say(f"  Not approved:     {sent}")
+
+
+SETTINGS_CHANGE = (
+    "To change them, run `uv run diffdata setup` in your own terminal and answer y to Change "
+    "it: it asks each question in turn, with your answers as the defaults, and shows every "
+    "change before it writes."
+)
+SETTINGS_BY_HAND = (
+    "Canvases, Google Docs and opted-out people aren't asked by setup: change them by editing "
+    "{path} (config.example.toml in the repo says what each one is)."
+)
+
+
+def show_settings(say: Callable[[str], None] = print) -> int:
+    """`diffdata settings` (#161): config.toml's settings, as setup's summary shows them, and
+    how to change them. It only reads. Notices show as their time, never their link, and
+    opted-out people, canvases and Google Docs as counts."""
+    here = Path.cwd() / config_module.CONFIG_NAME
+    if not config_module.user_config_file().is_file() and not here.is_file():
+        say("There's no config.toml yet. Run `uv run diffdata setup <team file>` to make one.")
+        return 1
+    try:
+        path = config_module.find_config()
+    except ConfigError as e:
+        say(f"diffdata settings: {e}")
+        return 1
+    try:
+        raw = read_raw(path)
+    except SetupError as e:
+        say(f"diffdata settings: {e}".replace(f" {NOTHING_WRITTEN}", ""))
+        return 1
+    sources = raw.get("sources", {})
+    store = raw.get("store", {})
+    local = raw.get("local", {})
+    space = str(sources.get("slack_workspace_url", ""))
+    channels = [str(e) for e in sources.get("slack_channels", []) or []]
+    table = sources.get(NOTICES_KEY, {})
+    table = table if isinstance(table, dict) else {}
+
+    def text(value) -> str:
+        return printable(str(value)) if value not in (None, "") else "not set"
+
+    def count(key: str) -> int:
+        value = sources.get(key, [])
+        return len(value) if isinstance(value, list) else 0
+
+    say(f"Your settings, from {printable(path)}:")
+    say(f"  Channels:         {', '.join(shown_channel(e) for e in channels) or 'none'}")
+    for number, entry in enumerate(channels):
+        found = old_notice(table, entry)
+        label = "  Notices:         " if number == 0 else "                   "
+        notice = describe_notice(found[1], space) if found else NOT_ADDED
+        say(f"{label} {shown_channel(entry)}: {notice}")
+    say(f"  Workspace:        {text(space)}")
+    say(f"  Data folder:      {text(local.get('data_dir'))}")
+    say(
+        f"  Team values:      bucket {text(store.get('bucket'))}, folder "
+        f"{text(store.get('folder'))} (the project code), project {text(store.get('project'))}"
+    )
+    say(f"  Producer handle:  {text(store.get('producer'))} (a pseudonym)")
+    say(f"  Not approved:     send {text(store.get('send_not_approved'))}")
+    say(
+        f"  Also:             {count('slack_opted_out')} opted-out people, "
+        f"{count('slack_canvases')} canvases, {count('google_docs')} Google Docs listed"
+    )
+    say(SETTINGS_CHANGE)
+    say(SETTINGS_BY_HAND.format(path=printable(path)))
+    return 0
 
 
 def setup(
@@ -1448,9 +1530,6 @@ def setup(
         raise SetupError(
             f"{settings} was written, but then something failed: {e}. Run setup again to finish."
         ) from None
-    prompter.say("")
-    prompter.say(f"Settings:     {folder}")
-    prompter.say(f"Data folder:  {data}")
     missing = missing_notices(new)
     if missing:
         prompter.say(

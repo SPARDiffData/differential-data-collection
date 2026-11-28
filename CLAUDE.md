@@ -61,7 +61,7 @@ These rules keep real data out of the repo and out of other companies' AI tools.
 
 ```
 src/diffdata/
-  cli.py            the `diffdata` command; `setup`, `check`, `clean-history`, `admin add-team`, `discover slack`, `consent`, `collect google-docs`, `scrub`, `push` and `export` are built
+  cli.py            the `diffdata` command; `setup`, `check`, `settings`, `clean-history`, `admin add-team`, `discover slack`, `consent`, `collect google-docs`, `scrub`, `push` and `export` are built
   consent/ discover/ collect/ organize/ scrub/ store/    one package per stage
   consent/approvals.py   the approvals file next to config.toml (CON-1, CON-3): approved, skipped or withdrawn, per canvas or Google file; it only grows
   consent/review.py   `diffdata consent review` and `withdraw`: a person approves new items from the reference log, typed in a terminal; they refuse to run anywhere else, as in Claude's tools
@@ -79,7 +79,7 @@ src/diffdata/
   common/documents.py   the shared document format (ORG-2): raw, versions, event log, clean copies
   common/check.py   `diffdata check` (#136): Git, uv, Claude Code (the command or the desktop app's), the repo folder, config.toml and the store key's place and mode; it only reads, and setup lists its gaps at the end
   common/history.py `diffdata clean-history` (#150): deletes this repo's Claude Code session history folders, after showing them and a typed yes; push offers it; only in a terminal a person types in, never under CLAUDECODE
-  common/export.py  `diffdata export` (#128): after day 7, the checks, `/slack-export test` and `/slack-export` in an interactive Claude Code (with DIFFDATA_EXPORT=1, which changes only the command's closing words, #159), the review, more rounds, scrub, a typed `push` for this scrub, then clean-history; resumes from the runs and push records; only in a terminal a person types in, never under CLAUDECODE
+  common/export.py  `diffdata export` (#128): after day 7, the checks, `/slack-export test` and `/slack-export` in an interactive Claude Code (with DIFFDATA_EXPORT=1, which changes only the command's closing words, #159; the Stop hook's mark closes it, #161), the review, more rounds, scrub, a typed `push` for this scrub, then clean-history; resumes from the runs and push records; only in a terminal a person types in, never under CLAUDECODE
   common/setup.py   `diffdata setup` (#130): reads the team file, asks for the channels, shows every value on one screen before writing config.toml, and puts the store key in place; it refuses to run anywhere but a terminal a person types in
 tests/              pytest; fixtures/ holds synthetic data only
 docs/requirements.md
@@ -90,7 +90,7 @@ config.example.toml copy to ~/.diffdata/config.toml, outside the repo, and fill 
 .claude/commands/review-pr.md      /review-pr, the independent PR review
 .claude/agents/pr-reviewer.md      the review agent: runs /review-pr in its own context, with no file-editing tools
 .claude/commands/slack-export.md   /slack-export, reads Slack channels and canvases through the connector (DIS-1, COL-2)
-.claude/settings.json              denies every Slack and Google write tool in this repo
+.claude/settings.json              denies every Slack and Google write tool in this repo; its Stop hook tells `diffdata export` Claude has finished (#161)
 .github/            PR template, Issue template, CI workflow
 AGENTS.md           points other AI agents, such as Codex, to these rules
 ```

@@ -257,6 +257,13 @@ def test_must_refuse_1_a_thread_line_the_parser_didnt_read_is_refused(config, ca
     err = capsys.readouterr().err
     assert "thread line" in err and "format may have changed" in err and "project team" in err
     assert "a line near the end of a message looks like a thread line" in err
+    # #161: with the masked shape of the lines at that place, and no text.
+    assert (
+        "The lines' shape" in err
+        and "| TEXT                 w.\n  | THREAD-LIKE          >> Thread: 9 replies (latest:"
+        in err
+    )
+    assert "Hello" not in err and "Sam" not in err and "2026" not in err
     assert inbox_files(config) == []
 
 

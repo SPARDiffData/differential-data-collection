@@ -18,7 +18,9 @@ of text blocks holding JSON, whose `messages` field is that text. In detailed mo
   change stops the export instead of losing threads.
 
   A post that forwards messages has one "Forwarded message from" line for each, after its
-  detail lines (#124). They stay part of the post's text.
+  detail lines (#124), or several when the forwarded text runs over several lines: from a
+  line starting "Forwarded message from " down to a line ending " — use slack_read_thread
+  or slack_read_channel to read it in context" (#161). They stay part of the post's text.
 
   slack_read_thread:
     === THREAD PARENT MESSAGE ===
@@ -90,11 +92,8 @@ FORWARDED = re.compile(
     r"(?:\?[^\s()]*)?\): .*"
     r" \u2014 use slack_read_thread or slack_read_channel to read it in context"
 )
-# A forwarded message whose text runs over several lines: its first line and its last line.
-FORWARDED_START = re.compile(
-    r"Forwarded message from .+ \(https://[A-Za-z0-9.-]+/archives/[A-Z][A-Z0-9]+/p[0-9]+"
-    r"(?:\?[^\s()]*)?\): .*"
-)
+# A forwarded message whose text runs over several lines ends with this. Its opening line only
+# needs to start with FORWARD_OPENING (forward_opening(), #161).
 FORWARDED_END = " \u2014 use slack_read_thread or slack_read_channel to read it in context"
 # For the thread-line guard only: what it passes over going up from a post's end, beyond
 # what the parser reads. A Reactions or Files line in any wording, and a forward that only
@@ -317,23 +316,37 @@ def reply_count(meta: dict[str, str]) -> int:
 
 def forwarded_start(lines: list[str], end: int) -> int:
     """Where the forwarded entries at the very end of `lines[:end]` start: each is one whole
-    line in the FORWARDED shape, or, when its text runs over several lines, a line starting
-    like one down to a line ending like one. Blank lines between them go with them."""
+    line in the FORWARDED shape, or, when its text runs over several lines, an opening line
+    down to a line ending like one (forward_opening()). Blank lines between them go with
+    them."""
     while end:
         line = lines[end - 1].rstrip()
         if not line.strip() or FORWARDED.fullmatch(line):
             end -= 1
         elif line.endswith(FORWARDED_END):
-            start = next(
-                (i for i in range(end - 2, -1, -1) if FORWARDED_START.fullmatch(lines[i].rstrip())),
-                None,
-            )
+            start = forward_opening(lines, end - 1)
             if start is None:
                 return end
             end = start
         else:
             return end
     return end
+
+
+def forward_opening(lines: list[str], ending: int) -> int | None:
+    """The opening line of the forward whose last line is `lines[ending]`, or None. As the
+    guard reads one (#161): a line above the ending that starts "Forwarded message from ",
+    quoted or not, whatever its link looks like. A forward's text can hold another forward's
+    opening line, so of the openings above, the one directly under the detail lines wins:
+    the line above it, past blank lines, is a detail line. Otherwise the nearest. A line that
+    only starts like a forward, with no ending line below it, is never an opening, so it can't
+    move a Thread line out of a post's text (must-refuse 2)."""
+    openings = [i for i in range(ending - 1, -1, -1) if is_forward_opening(lines[i])]
+    for i in openings:
+        above = next((x for x in reversed(lines[:i]) if x.strip()), None)
+        if above is not None and detail_line(above):
+            return i
+    return openings[0] if openings else None
 
 
 def split_tail(lines: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
@@ -414,6 +427,12 @@ def thread_place(lines: list[str]) -> tuple[str | None, bool]:
     since a forward's text can hold another forward's opening line, the line above every
     opening line above it is checked too. It's wider than the parser's scan on purpose,
     and changes nothing the parser keeps."""
+    at, passed = thread_place_at(lines)
+    return (lines[at].rstrip() if at is not None else None), passed
+
+
+def thread_place_at(lines: list[str]) -> tuple[int | None, bool]:
+    """thread_place(), with the place as the line's index in `lines`."""
     i = len(lines)
     thread_passed = False
     while i:
@@ -433,13 +452,39 @@ def thread_place(lines: list[str]) -> tuple[str | None, bool]:
         elif line.endswith(FORWARDED_END):
             openings = [j for j in range(i - 2, -1, -1) if is_forward_opening(lines[j])]
             for j in openings:
-                above = next((x.rstrip() for x in reversed(lines[:j]) if x.strip()), None)
-                if above is not None and (thread_detail(above) or thread_shaped(above)):
-                    return above, thread_passed or thread_detail(above)
+                k = next((x for x in range(j - 1, -1, -1) if lines[x].strip()), None)
+                if k is not None and (thread_detail(lines[k]) or thread_shaped(lines[k])):
+                    return k, thread_passed or thread_detail(lines[k])
             i = openings[0] if openings else i - 1
         else:
-            return line, thread_passed
+            return i - 1, thread_passed
     return None, thread_passed
+
+
+def unread_parts(tool_response) -> list[list[str]]:
+    """The lines the guard looks at in a channel read, part by part (unread_thread_lines())."""
+    text = result_text(tool_response)
+    markers = list(MARKER.finditer(text))  # as parse_result splits it
+    unread = [text[: markers[0].start()] if markers else text]
+    for i, marker in enumerate(markers):
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
+        block = text[marker.end() : end]
+        if marker["replies"]:
+            unread.append(block)
+        elif parts := block_parts(block, marker["who"]):
+            # The parser's text, with the detail lines it read taken out: a Thread line the
+            # guard passes in it is one the parser didn't read.
+            unread.append("\n".join(parts[2]))
+    return [part.split("\n") for part in unread]
+
+
+def refused_at(lines: list[str]) -> int | None:
+    """Where the guard refuses these lines: the Thread line's place, or 0 when a Thread
+    detail line was passed with no line above it. None if it doesn't refuse them."""
+    at, passed = thread_place_at(lines)
+    if passed or (at is not None and thread_shaped(lines[at])):
+        return at if at is not None else 0
+    return None
 
 
 def unread_thread_lines(tool_response) -> int:
@@ -453,23 +498,107 @@ def unread_thread_lines(tool_response) -> int:
     line, and the hook refuses the page. A message the parser couldn't read at all is left
     out here: parse_result counts it, and that keeps the channel's start point where it was
     (slack_state)."""
-    text = result_text(tool_response)
-    markers = list(MARKER.finditer(text))  # as parse_result splits it
-    unread = [text[: markers[0].start()] if markers else text]
-    found = 0
-    for i, marker in enumerate(markers):
-        end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
-        block = text[marker.end() : end]
-        if marker["replies"]:
-            unread.append(block)
-        elif parts := block_parts(block, marker["who"]):
-            # The parser's text, with the detail lines it read taken out: a Thread line the
-            # guard passes in it is one the parser didn't read.
-            unread.append("\n".join(parts[2]))
-    for part in unread:
-        place, passed = thread_place(part.split("\n"))
-        found += passed or (place is not None and thread_shaped(place))
-    return found
+    return sum(refused_at(lines) is not None for lines in unread_parts(tool_response))
+
+
+# The masked shape of the lines a refusal is about (#161), so a stop can be diagnosed from
+# its message alone. Only these words are kept: the connector's own words around a Thread
+# line, a forward and a detail line. Every other run of letters becomes "w", every run of
+# digits "9". ASCII punctuation, spaces and the connector's own dash stay; any other sign
+# becomes "?". So no text, name, ID, email or link can show: only its outline
+# (must-refuse 3).
+SHAPE_WORDS = frozenset(
+    {
+        "Thread",
+        "thread",
+        "replies",
+        "reply",
+        "latest",
+        "Forwarded",
+        "Reactions",
+        "Reaction",
+        "Files",
+        "File",
+        "ID",
+        "slack_read_thread",
+        "slack_read_channel",
+        "https",
+        "http",
+        "archives",
+    }
+)
+SHAPE_TOKEN = re.compile(r"[^\W\d]+|\d+")  # a run of letters (or _), or of digits
+SHAPE_KEPT = frozenset(" !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~\u2014")
+SHAPE_LINE_CAP = 100
+SHAPE_LINES = 8
+SHAPE_POSTS = 2
+
+
+def mask_line(line: str) -> str:
+    """One line's shape: fixed words, "w", "9" and punctuation only, at most
+    SHAPE_LINE_CAP characters."""
+
+    def token(match: re.Match) -> str:
+        word = match[0]
+        if word in SHAPE_WORDS:
+            return word
+        return "9" if word[0].isdigit() else "w"
+
+    masked = SHAPE_TOKEN.sub(token, line.rstrip().replace("\t", " "))
+    masked = "".join(c if c in SHAPE_KEPT or c in "w9" or c.isalpha() else "?" for c in masked)
+    # Letters left are only from the fixed words: anything else became "w" above.
+    return masked if len(masked) <= SHAPE_LINE_CAP else masked[: SHAPE_LINE_CAP - 1] + "\u2026"
+
+
+# For the shape's tags only: a forward's opening line in the shape the parser needed before
+# #161. Whether an opening has it tells the project team which part of a new shape differs.
+STRICT_OPENING = re.compile(
+    r"Forwarded message from .+ \(https://[A-Za-z0-9.-]+/archives/[A-Z][A-Z0-9]+/p[0-9]+"
+    r"(?:\?[^\s()]*)?\): .*"
+)
+
+
+def line_tag(line: str) -> str:
+    """What the parser and the guard take a line for, as a tag before its shape (#161)."""
+    line = line.rstrip()
+    if not line.strip():
+        return "BLANK"
+    if thread_detail(line):
+        return "THREAD-DETAIL"
+    if thread_shaped(line):
+        return "THREAD-LIKE"
+    if FORWARDED.fullmatch(line):
+        return "FORWARD"
+    if detail_line(line):
+        return "DETAIL"
+    if DETAIL_START.match(unquoted(line)):
+        return "DETAIL-LIKE"
+    ending = line.endswith(FORWARDED_END)
+    if is_forward_opening(line):
+        quoted = "QUOTED-" if unquoted(line) != line else ""
+        strict = "STRICT" if STRICT_OPENING.fullmatch(unquoted(line)) else "OTHER"
+        return f"{quoted}OPENING-{strict}" + ("+ENDING" if ending else "")
+    return "ENDING" if ending else "TEXT"
+
+
+def refused_shapes(tool_response) -> list[list[str]]:
+    """For each place the guard refuses in a channel read (at most SHAPE_POSTS), the masked
+    shape of its lines: from the line above the Thread line's place to the post's end, at
+    most SHAPE_LINES lines, then how many more there were. Each line starts with its tag
+    (line_tag()), which names only what kind of line it is."""
+    shapes = []
+    for lines in unread_parts(tool_response):
+        at = refused_at(lines)
+        if at is None:
+            continue
+        window = trim_blank(lines[max(at - 1, 0) :])
+        shown = [f"{line_tag(line):<20} {mask_line(line)}" for line in window[:SHAPE_LINES]]
+        if len(window) > SHAPE_LINES:
+            shown.append(f"({len(window) - SHAPE_LINES} more lines)")
+        shapes.append(shown)
+        if len(shapes) == SHAPE_POSTS:
+            break
+    return shapes
 
 
 def parse_files(value: str) -> list[dict]:

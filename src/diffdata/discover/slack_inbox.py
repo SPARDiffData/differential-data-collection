@@ -76,6 +76,7 @@ from diffdata.discover.slack_parse import (
     parse_result,
     raw_text,
     real_markers,
+    refused_shapes,
     result_json,
     result_text,
     search_messages,
@@ -632,13 +633,7 @@ def save(config: Config, payload: bytes, now: datetime | None = None) -> int:
         # Before the opt-out cut, which could drop such a line with its author's text. A
         # thread line the parser can't read would leave that thread out of the export, and
         # the start point would move past it (#159).
-        return fail(
-            'This channel read has a post whose thread line ("Thread: N replies") '
-            "diffdata couldn't read, so it wasn't saved: the threads under it would be missed. "
-            "The Slack connector's format may have changed, or a line near the end of a "
-            "message looks like a thread line. Stop the export and tell the user: they can "
-            "pass this message to the project team."
-        )
+        return fail(thread_refusal(response))
     left, left_names = 0, {}
     if tool in SAVED_TOOLS and config.slack_opted_out:
         # People who opted out (#105): their messages are cut to a stub before anything is
@@ -824,6 +819,28 @@ def check(config: Config, payload: bytes, now: datetime | None = None) -> int:
             "the read was stopped before it ran (CON-1). Stop the export."
         )
     return 0
+
+
+def thread_refusal(response) -> str:
+    """Why a channel read with an unread Thread line was refused, with the masked shape of
+    the lines at that place (#161): fixed words, "w" for a word, "9" for digits and
+    punctuation, never the text, so the project team can diagnose it from this alone."""
+    message = (
+        'This channel read has a post whose thread line ("Thread: N replies") '
+        "diffdata couldn't read, so it wasn't saved: the threads under it would be missed. "
+        "The Slack connector's format may have changed, or a line near the end of a "
+        "message looks like a thread line. Stop the export and tell the user: they can "
+        "pass this message to the project team, with the shape below as it is."
+    )
+    shapes = refused_shapes(response)
+    lines = [
+        "",
+        "The lines' shape: what each line was taken for, then each word as w and each number "
+        "as 9 (no text):",
+    ]
+    for n, shape in enumerate(shapes, start=1):
+        lines += [f"Post {n}:", *(f"  | {line}" for line in shape)]
+    return message + "\n".join(lines) if shapes else message
 
 
 def tell_claude(note: str) -> int:

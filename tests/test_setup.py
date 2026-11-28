@@ -1029,8 +1029,7 @@ def test_must_refuse_19_the_screen_shows_every_chosen_value_before_the_yes(home)
         str(home / "diffdata-data"),
         "bucket example-bucket, folder team-a (the project code), project example-project",
         f"from the team file {path}",
-        "Not approved:     no: push sends none of them",
-        "a store key and a Google client file",
+        "Not approved:     no, push sends none",
         "example-project-kkkk (a pseudonym)",
         PSEUDONYM,
     ):
@@ -1413,7 +1412,7 @@ NOTICE = "https://example.slack.com/archives/C00000002/p1700000000000100"
 OTHER_CHANNEL = "https://example.slack.com/archives/C00000003/p1700000000000200"
 OTHER_SPACE = "https://other.slack.com/archives/C00000002/p1700000000000100"
 REPLY = f"{NOTICE}?thread_ts=1700000000.000050&cid=C00000002"
-ASK_NOTICE = "type none if everyone in it agreed directly"
+ASK_NOTICE = "Paste the link, type none if everyone agreed directly"
 
 
 def notices(home: Path) -> dict | None:
@@ -1432,10 +1431,13 @@ def test_each_channel_gets_one_notice_question_after_the_channels(home):
     assert code == 0
     assert asked(script, ASK_NOTICE) == 2
     help_lines = [line for line in script.shown if line.startswith("Notice link for")]
+    tail = (
+        ": paste the link of the notice you pinned in it (its menu, Copy link). Its time starts "
+        "the 7 days. If everyone in it agreed directly and there's no notice, type none."
+    )
     assert help_lines == [
-        "Notice link for example-channel: paste the pinned notice's link (its menu, Copy link),",
-        "Notice link for C00000002 (a channel ID): paste the pinned notice's link (its menu, "
-        "Copy link),",
+        f"Notice link for example-channel{tail}",
+        f"Notice link for C00000002 (a channel ID){tail}",
     ]
     assert "or press Enter to add it later: " in script.text
     assert script.text.index("Channels") < script.text.index("Notice link for")
@@ -1741,24 +1743,28 @@ def written_send(home) -> str:
     return tomllib.loads(settings(home).read_text(encoding="utf-8"))["store"]["send_not_approved"]
 
 
-def test_must_refuse_25_enter_or_another_answer_asks_again_on_a_first_run(home):
+def test_must_refuse_25_another_answer_asks_again_and_enter_takes_y_on_a_first_run(home):
+    # #161: Enter takes y on a first run, with one plain sentence on what it means.
     code, script = run(
-        home, *quick_answers(), team=team_file(home), steps=False,
-        not_approved=("", "maybe", "y"),
+        home, *quick_answers(), team=team_file(home), steps=False, not_approved=("maybe", ""),
     )  # fmt: skip
     assert code == 0
     assert written_send(home) == "yes"
-    assert script.text.count(setup.NOT_APPROVED_QUESTION) == 3
-    assert script.text.count("Please type y or n.") >= 2
+    assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} [Y/n]") == 2
+    assert "Please type y or n, or press Enter for y." in script.text
     assert setup.NOT_APPROVED_HELP in script.text
     assert "never given to consumers" in setup.NOT_APPROVED_HELP
+    assert setup.NOT_APPROVED_HELP.count(". ") == 0  # one sentence
 
 
-def test_must_refuse_25_the_answer_is_on_the_screen_before_the_write(home):
-    _, script = run(home, *quick_answers(), team=team_file(home), steps=False, not_approved=("y",))
+def test_must_refuse_25_the_answer_is_on_the_screen_before_the_typed_y(home):
+    # The summary still needs its typed y: Enter there asks again (must-refuse 16).
+    code, script = run(
+        home, *quick_answers(), team=team_file(home), steps=False, not_approved=("",)
+    )
     question = next(i for i, line in enumerate(script.shown) if line.startswith("Write this?"))
     before = "\n".join(script.shown[:question])
-    assert "Not approved:     yes: sent to the not-approved part of your team's folder" in before
+    assert "Not approved:     yes, to the part never given to consumers" in before
 
 
 def test_must_refuse_25_n_writes_no(home):
@@ -1766,15 +1772,22 @@ def test_must_refuse_25_n_writes_no(home):
     assert written_send(home) == "no"
 
 
-def test_must_refuse_26_a_rerun_shows_the_value_and_still_needs_y_or_n(home):
+@pytest.mark.parametrize(("saved", "shown"), [("yes", "[Y/n]"), ("no", "[y/N]")])
+def test_must_refuse_26_a_rerun_shows_the_value_and_enter_keeps_it(home, saved, shown):
     path = existing(home)  # send_not_approved = "yes"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            'send_not_approved = "yes"', f'send_not_approved = "{saved}"'
+        ),
+        encoding="utf-8",
+    )
     old = tomllib.loads(path.read_text(encoding="utf-8"))
-    code, script = run(home, *CHANGE, team=None, not_approved=("", "", "y"))
+    code, script = run(home, *CHANGE, team=None, not_approved=("maybe", ""))
     assert code == 0
-    assert "Your config.toml says: yes." in script.text
-    assert script.text.count(setup.NOT_APPROVED_QUESTION) == 3
+    assert f"Your config.toml says: {saved}." in script.text
+    assert script.text.count(f"{setup.NOT_APPROVED_QUESTION} {shown}") == 2
     new = tomllib.loads(path.read_text(encoding="utf-8"))
-    assert new["store"]["send_not_approved"] == "yes"
+    assert new["store"]["send_not_approved"] == saved
     for table in ("local",):
         assert new[table] == old[table]
     assert {k: v for k, v in new["sources"].items() if k != "slack_channels"} == {
@@ -2071,3 +2084,51 @@ def test_156_a_key_that_isnt_a_channel_name_is_never_changed_or_printed(home):
     assert odd not in script.text
     assert "also under the name" not in script.text
     assert path.read_bytes() == before
+
+
+# --- #161: `diffdata settings` -------------------------------------------------------------
+
+
+def test_settings_shows_each_setting_and_how_to_change_them(home, capsys):
+    path = existing(home)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            'slack_channels = ["old-channel"]', 'slack_channels = ["old-channel", "C00000002"]'
+        ),
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+    assert cli.main(["settings"]) == 0
+    out = capsys.readouterr().out
+    for shown in (
+        f"Your settings, from {path}:",
+        "Channels:         old-channel, C00000002 (a channel ID)",
+        "old-channel: none (everyone agreed directly)",
+        "C00000002 (a channel ID): the notice posted",
+        "Workspace:        https://example.slack.com",
+        "bucket example-bucket, folder team-a (the project code), project example-project",
+        "Producer handle:  saved-handle-1 (a pseudonym)",
+        "Not approved:     send yes",
+        "2 opted-out people, 1 canvases, 1 Google Docs listed",
+        "run `uv run diffdata setup` in your own terminal and answer y to Change it",
+        f"editing {path}",
+    ):
+        assert shown in out, shown
+    # Counts and times only: no opted-out ID, canvas, doc or notice link.
+    for private in ("U00000001", "W00000002", "F00000001", "1AbCdEf", "/archives/"):
+        assert private not in out
+    assert path.read_bytes() == before  # it only reads
+
+
+def test_settings_without_a_config_says_to_run_setup(home, capsys):
+    assert cli.main(["settings"]) == 1
+    assert "There's no config.toml yet. Run `uv run diffdata setup" in capsys.readouterr().out
+
+
+def test_settings_with_a_config_that_isnt_toml_says_so(home, capsys):
+    path = settings(home)
+    path.parent.mkdir(parents=True)
+    path.write_text("not = [toml", encoding="utf-8")
+    assert cli.main(["settings"]) == 1
+    out = capsys.readouterr().out
+    assert "can't be read as TOML" in out and setup.NOTHING_WRITTEN not in out

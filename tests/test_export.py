@@ -3,6 +3,7 @@ Google, the scrub, the push and clean-history are all stubbed: CI never runs rea
 Slack. Synthetic data only."""
 
 import json
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from conftest import team_store
 from diffdata import cli
 from diffdata.common import export
 from diffdata.common.config import Config
+from diffdata.common.history import clean as real_clean
 from diffdata.consent.review import run_review as real_run_review
 from diffdata.discover import slack_inbox
 from diffdata.discover.slack_inbox import begin, open_run
@@ -190,6 +192,7 @@ def test_one_command_runs_every_step_in_order(world):
     assert [argv[-1] for argv in w.claude_argv] == ["/slack-export test", "/slack-export"]
     # Before each start: how to come back, and which account to sign in with.
     assert sum("type /exit" in s and "same Claude account" in s for s in w.said) == 2
+    assert sum("it closes and you come back here" in s for s in w.said) == 2
 
 
 def test_the_review_starts_by_itself_with_no_question_first(world):
@@ -202,11 +205,11 @@ def test_the_review_starts_by_itself_with_no_question_first(world):
 
 
 def test_a_failed_test_run_stops_before_the_export(world):
-    w = world(["y", "push"])
+    w = world([""])
     w.builds_test = False
     assert run(w) == 1
     assert w.calls == ["claude test"]
-    assert w.asked == []
+    assert w.asked == [export.history.OFFER_ASK]  # only the clean-history offer (#161)
     assert any("The test run didn't finish" in s for s in w.said)
 
 
@@ -217,7 +220,7 @@ def test_no_to_export_now_stops_with_nothing_more_read(world):
 
 
 def test_a_failed_export_stops_before_the_review(world):
-    w = world(["y"])
+    w = world(["y", ""])
     w.builds_export = False
     assert run(w) == 1
     assert w.calls == ["claude test", "claude"]
@@ -225,6 +228,7 @@ def test_a_failed_export_stops_before_the_review(world):
 
 def test_an_earlier_test_runs_build_doesnt_count_as_this_ones(world):
     w = world(["y"])
+    w.answers = [""]
     write_run(w.data, test=True, at=datetime.now(UTC) - timedelta(hours=1))
     w.builds_test = False
     assert run(w) == 1
@@ -437,16 +441,31 @@ def test_claude_gets_only_the_slash_command(world):
 
 def test_claude_starts_in_the_repo_folder_with_no_flags(monkeypatch):
     started = []
-    monkeypatch.setattr(export.subprocess, "run", lambda argv, **kw: started.append((argv, kw)))
+
+    class Child:
+        pid = 0
+
+        def __init__(self, argv, **kw):
+            started.append((argv, kw))
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(export.subprocess, "Popen", Child)
     export.start_claude([CLAUDE, "/slack-export"])
     argv, kw = started[0]
     assert argv == [CLAUDE, "/slack-export"]
     env = kw.pop("env")
-    assert kw == {"cwd": export.REPO, "check": False}
+    assert kw == {"cwd": export.REPO}
     assert not any(a.startswith("-") for a in argv)
     # #159: only the child's environment says it's under the export; the rest is passed on.
+    # #161: with where the Stop hook leaves its mark, in a folder made for this Claude.
+    done = Path(env.pop("DIFFDATA_EXPORT_DONE"))
     assert env == {**export.os.environ, "DIFFDATA_EXPORT": "1"}
+    assert done.name == export.DONE_NAME and done.parent.name.startswith(export.DONE_PREFIX)
+    assert not done.parent.exists()  # removed once Claude has ended
     assert "DIFFDATA_EXPORT" not in export.os.environ
+    assert "DIFFDATA_EXPORT_DONE" not in export.os.environ
 
 
 def test_after_claude_closes_the_export_says_where_it_is_and_what_comes_next(world):
@@ -613,10 +632,10 @@ def test_config_is_read_again_after_the_list_fetch_before_the_scrub_and_before_t
 
 
 def test_a_build_with_nothing_saved_isnt_a_test_that_worked(world):
-    w = world(["y", "push"])
+    w = world([""])
     w.hook_saves = False
     assert run(w) == 1
-    assert w.calls == ["claude test"] and w.asked == []
+    assert w.calls == ["claude test"] and w.asked == [export.history.OFFER_ASK]
 
 
 def test_the_checks_run_again_before_each_claude(world, monkeypatch):
@@ -721,3 +740,262 @@ def test_begin_marks_a_test_run(tmp_path):
 def test_the_slack_export_command_marks_its_test_run():
     body = (Path(export.REPO) / ".claude" / "commands" / "slack-export.md").read_text()
     assert "add `--test` to `begin` in step 2" in body
+
+
+# #161: after a stop, nothing uploaded, Claude's message to the project team, clean-history
+
+
+def test_after_a_stop_it_says_nothing_was_uploaded_and_to_send_claudes_message(world):
+    w = world(["y", ""])
+    w.builds_export = False
+    assert run(w) == 1
+    stop = next(s for s in w.said if "didn't finish" in s)
+    assert "The export didn't finish" in stop and "Nothing was uploaded" in stop
+    assert "send it to the project team" in stop
+    assert "push" not in w.calls and "scrub" not in w.calls
+    assert w.said[-1].startswith("diffdata export: stopped.")
+
+
+def test_after_a_stop_clean_history_runs_on_its_own_typed_yes(world):
+    w = world(["yes"])
+    w.builds_test = False
+    assert run(w) == 1
+    assert w.calls == ["claude test", "clean-history"]
+    assert any(export.history.OFFER in s for s in w.said)
+
+
+@pytest.mark.parametrize("answer", ["", "y", "no"])
+def test_after_a_stop_anything_but_yes_skips_clean_history(world, answer):
+    w = world([answer, ""])
+    w.builds_test = False
+    assert run(w) == 1
+    assert "clean-history" not in w.calls
+
+
+def test_must_refuse_5_clean_history_after_a_stop_keeps_its_own_refusals(world, monkeypatch):
+    # The real clean(), which refuses unless a person in a terminal runs it, and asks for its
+    # own typed yes before deleting anything.
+    w = world(["yes"])
+    w.builds_test = False
+    monkeypatch.setattr(export.history, "clean", real_clean)
+    monkeypatch.setattr(export.history, "by_a_person", lambda: False)
+    deleted = []
+    monkeypatch.setattr(export.history, "delete", lambda *a: deleted.append(a))
+    assert run(w) == 1
+    assert any(export.history.NOT_A_TERMINAL in s for s in w.said)
+    assert deleted == []
+
+
+def test_must_refuse_5_clean_history_after_a_stop_asks_for_its_own_typed_yes(
+    world, monkeypatch, tmp_path
+):
+    w = world(["yes", "y", "no"])
+    w.builds_test = False
+    monkeypatch.setattr(export.history, "clean", real_clean)
+    monkeypatch.setattr(export.history, "by_a_person", lambda: True)
+    folder = tmp_path / "projects" / "fake-session-folder"
+    found = export.history.Found(
+        projects=tmp_path / "projects", repo=tmp_path, roots=(), keep=[], matched={folder: ()}
+    )
+    monkeypatch.setattr(export.history, "find", lambda *a: found)
+    monkeypatch.setattr(export.history, "sessions_in", lambda checked: 1)
+    deleted = []
+    monkeypatch.setattr(export.history, "delete", lambda *a: deleted.append(a))
+    assert run(w) == 1
+    assert export.history.ASK in w.asked  # clean's own question
+    assert deleted == []  # "y" asked again, "no" kept them
+
+
+# #161: the Stop hook leaves a mark, and the export closes the Claude Code it started
+
+
+def stop_payload(message: str, event: str = "Stop") -> bytes:
+    return json.dumps(
+        {"hook_event_name": event, "last_assistant_message": message, "stop_hook_active": False}
+    ).encode("utf-8")
+
+
+@pytest.fixture
+def export_folder():
+    folder = Path(export.tempfile.mkdtemp(prefix=export.DONE_PREFIX))
+    yield folder
+    shutil.rmtree(folder)
+
+
+def under_export(folder: Path, **changes) -> dict:
+    return {"DIFFDATA_EXPORT": "1", "DIFFDATA_EXPORT_DONE": str(folder / export.DONE_NAME)} | (
+        changes
+    )
+
+
+@pytest.mark.parametrize("line", sorted(export.CLOSING_LINES))
+def test_the_stop_hook_marks_claude_finished_on_a_closing_line(export_folder, line):
+    message = f"Built 3 channels.\n\n`{line}`\n"
+    assert export.claude_finished(stop_payload(message), under_export(export_folder)) == 0
+    assert (export_folder / export.DONE_NAME).exists()
+
+
+def test_the_closing_lines_are_the_ones_slack_export_writes():
+    body = (Path(export.REPO) / ".claude" / "commands" / "slack-export.md").read_text("utf-8")
+    for line in export.CLOSING_LINES:
+        assert f"`{line}`" in body
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Which channel did you mean? Type /exit to go back to diffdata export.",
+        "Type /exit to go back to diffdata export.\nShall I carry on?",  # a question after it
+        "Type /exit to go back to diffdata export. Or tell me what to do next?",
+        "Should I read the next page?",
+        "",
+    ],
+)
+def test_must_refuse_4_the_stop_hook_does_nothing_while_claude_waits_for_the_person(
+    export_folder, message
+):
+    assert export.claude_finished(stop_payload(message), under_export(export_folder)) == 0
+    assert not (export_folder / export.DONE_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        # A permission prompt notice, which isn't a Stop.
+        json.dumps(
+            {
+                "hook_event_name": "Notification",
+                "notification_type": "permission_prompt",
+                "message": "Claude needs your permission",
+            }
+        ).encode(),
+        json.dumps({"hook_event_name": "Stop"}).encode(),  # no last message (an old Claude Code)
+        b"not json",
+        b"[]",
+    ],
+)
+def test_must_refuse_4_the_stop_hook_ignores_anything_but_a_finished_stop(export_folder, payload):
+    assert export.claude_finished(payload, under_export(export_folder)) == 0
+    assert not (export_folder / export.DONE_NAME).exists()
+
+
+def test_must_refuse_4_the_stop_hook_does_nothing_without_diffdata_export(export_folder):
+    payload = stop_payload(export.CLOSING_LINE)
+    for env in (
+        {"DIFFDATA_EXPORT_DONE": str(export_folder / export.DONE_NAME)},
+        under_export(export_folder, DIFFDATA_EXPORT="0"),
+        under_export(export_folder, DIFFDATA_EXPORT=""),
+    ):
+        assert export.claude_finished(payload, env) == 0
+        assert not (export_folder / export.DONE_NAME).exists()
+
+
+def test_must_refuse_4_the_stop_hook_writes_only_in_a_folder_the_export_made(
+    export_folder, tmp_path
+):
+    payload = stop_payload(export.CLOSING_LINE)
+    other = Path(export.tempfile.mkdtemp(prefix="someone-else-"))
+    try:
+        for done in (
+            tmp_path / export.DONE_NAME,  # not in the temporary folder
+            other / export.DONE_NAME,  # not a folder the export made
+            export_folder / "other-name",
+            export_folder / "inner" / export.DONE_NAME,
+            Path(export.DONE_NAME),  # not absolute
+        ):
+            env = under_export(export_folder, DIFFDATA_EXPORT_DONE=str(done))
+            assert export.claude_finished(payload, env) == 0
+            assert not done.exists()
+        gone = Path(export.tempfile.gettempdir()) / f"{export.DONE_PREFIX}gone" / export.DONE_NAME
+        assert (
+            export.claude_finished(
+                payload, under_export(export_folder, DIFFDATA_EXPORT_DONE=str(gone))
+            )
+            == 0
+        )
+        assert not gone.parent.exists()
+    finally:
+        shutil.rmtree(other)
+
+
+def test_the_cli_step_runs_the_stop_hook(monkeypatch, export_folder):
+    seen = []
+    monkeypatch.setattr(export, "claude_finished", lambda payload: seen.append(payload) or 0)
+
+    class Stdin:
+        buffer = __import__("io").BytesIO(b"{}")
+
+    monkeypatch.setattr(cli.sys, "stdin", Stdin)
+    assert cli.main(["discover", "slack", "finished"]) == 0
+    assert seen == [b"{}"]
+
+
+def test_the_stop_hook_is_in_the_repos_settings_and_never_blocks():
+    settings = json.loads((Path(export.REPO) / ".claude" / "settings.json").read_text("utf-8"))
+    [entry] = settings["hooks"]["Stop"]
+    [hook] = entry["hooks"]
+    assert hook["command"] == "uv"
+    assert hook["args"][-3:] == ["discover", "slack", "finished"]
+    assert not any(a.startswith("--dangerously") or "permission" in a for a in hook["args"])
+    assert set(settings["hooks"]) == {"Stop"}
+
+
+# A real child process stands in for Claude Code: it reads DIFFDATA_EXPORT_DONE as the hook
+# would, leaves the mark, and waits. Runs on macOS, Linux and Windows.
+FAKE_CLAUDE = (
+    "import os, sys, time\n"
+    "from diffdata.common import export\n"
+    'payload = (\'{"hook_event_name": "Stop", "last_assistant_message": "%s"}\' '
+    "% sys.argv[1]).encode()\n"
+    "export.claude_finished(payload)\n"
+    "time.sleep(60)\n"
+)
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(export, "GRACE_SECONDS", 0)
+    monkeypatch.setattr(export, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(export, "terminal_state", lambda: None)
+
+
+def test_the_export_closes_its_claude_once_the_hook_marks_it_finished(quick):
+    started = export.time.monotonic()
+    export.start_claude([export.sys.executable, "-c", FAKE_CLAUDE, export.CLOSING_LINE])
+    assert export.time.monotonic() - started < 30  # closed, not the child's 60 seconds
+
+
+def test_the_export_waits_while_claude_hasnt_finished(quick, monkeypatch):
+    # A question as the last message leaves no mark: the child ends on its own here (as when
+    # the producer types /exit), and the export only waited.
+    closed = []
+    monkeypatch.setattr(export, "close", lambda child: closed.append(child))
+    script = FAKE_CLAUDE.replace("time.sleep(60)", "time.sleep(1)")
+    export.start_claude([export.sys.executable, "-c", script, "Shall I go on?"])
+    assert closed == []
+
+
+def test_close_ends_only_the_child_it_is_given(quick):
+    child = export.subprocess.Popen([export.sys.executable, "-c", "import time; time.sleep(60)"])
+    other = export.subprocess.Popen([export.sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        export.close(child)
+        assert child.poll() is not None
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_ctrl_c_while_claude_runs_closes_it_too(quick, monkeypatch):
+    closed = []
+    real_close = export.close
+    monkeypatch.setattr(export, "close", lambda child: closed.append(child) or real_close(child))
+
+    def interrupted(child, done):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(export, "wait_or_close", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        export.start_claude([export.sys.executable, "-c", "import time; time.sleep(60)"])
+    assert closed and closed[0].poll() is not None
