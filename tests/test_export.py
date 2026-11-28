@@ -46,6 +46,7 @@ def write_run(
         "closed_at": slack_inbox.utc_iso(at + timedelta(seconds=1)),
         "closed_why": why,
         "test": test,
+        "channels": {},
     }
     folder = slack_inbox.slack_dir(data) / "runs"
     folder.mkdir(parents=True, exist_ok=True)
@@ -85,6 +86,7 @@ class World:
         self.complete = True
         self.pushed_with: list[str | None] = []
         self.last_message: str | None = None  # from the Stop hook's mark (#163)
+        self.home = config.data_dir.parent / "home-diffdata"  # stands in for ~/.diffdata/
 
     def ask(self, question: str) -> str:
         self.asked.append(question)
@@ -105,8 +107,9 @@ class World:
                 self.read |= self.approved
         return self.last_message
 
-    def review(self, config, *rest) -> int:
+    def review(self, config, *rest, **options) -> int:
         assert not rest, "the review gets no answer and no streams from export"
+        assert options == {"under_export": True}, "only the flag that drops the hand-run steps"
         self.calls.append("review")
         if self.approve_at_review:
             self.approved |= self.approve_at_review.pop(0)
@@ -159,7 +162,13 @@ def world(tmp_path, monkeypatch):
         def collect(config):
             w.calls.append("google fetch")
             w.fetched |= set(w.docs)
+            for doc in w.docs:  # a clean copy, where the real fetch's build leaves one
+                write_doc_copy(w.data, doc)
             return "Fetched."
+
+        w.home.mkdir(parents=True, exist_ok=True)
+        (w.home / export.google_signin.CLIENT_FILE).write_text("{}")
+        monkeypatch.setattr(export.google_signin, "signin_home", lambda: w.home)
 
         monkeypatch.setattr(export.google_signin, "sign_in", sign_in)
         monkeypatch.setattr(export.google_fetch, "collect", collect)
@@ -171,6 +180,12 @@ def world(tmp_path, monkeypatch):
         return w
 
     return make
+
+
+def write_doc_copy(data: Path, doc: str) -> None:
+    folder = data / "documents" / "current"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"google-doc_Fake title_{doc}.md").write_text("Made-up text.\n")
 
 
 def run(w: World) -> int:
@@ -272,12 +287,137 @@ def test_docs_fetched_before_skip_the_sign_in(world):
     assert "google sign-in" not in w.calls and "google fetch" in w.calls
 
 
-def test_stop_in_the_rounds_stops_before_the_scrub(world):
-    w = world(["y", "stop"])
+def test_stop_in_the_rounds_ends_the_rounds_and_goes_on_to_the_scrub(world):
+    # #165: stop means no more rounds, not the end of the export.
+    w = world(["y", "stop", "push"])
     w.approve_at_review = [{"F0FAKE001"}]
-    assert run(w) == 1
-    assert "scrub" not in w.calls and "push" not in w.calls
-    assert any("review answers so far are kept" in s for s in w.said)
+    assert run(w) == 0
+    assert w.calls == ["claude test", "claude", "review", "scrub", "push", "clean-history"]
+    assert any("No more rounds. Next: the scrub" in s for s in w.said)
+
+
+def test_must_refuse_165_2_stop_collects_nothing_more_and_push_still_needs_its_word(world):
+    # Nothing is collected after stop: no Claude, no sign-in, no fetch, no more review.
+    w = world(["y", "stop", ""])
+    w.approve_at_review = [{"F0FAKE001"}]
+    w.docs = ["FAKE-doc-id-0000000000001"]
+    assert run(w) == 0
+    assert w.calls == ["claude test", "claude", "review", "scrub"]
+    assert "push" not in w.calls and any("Nothing was sent" in s for s in w.said)
+    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
+
+
+def test_must_refuse_165_2_a_push_after_stop_is_for_the_manifest_read(world):
+    w = world(["y", "stop", "push"])
+    w.approve_at_review = [{"F0FAKE001"}]
+    run(w)
+    assert w.pushed_with == [store_push.manifest_digest(w.data)] and w.pushed_with[0]
+
+
+# #165: no Google client, or a sign-in or fetch that fails: the export goes on without them
+
+
+def test_without_a_google_client_the_docs_are_skipped_and_the_export_goes_on(world):
+    w = world(["y", "push"])
+    w.docs = ["FAKE-doc-id-0000000000001"]
+    (w.home / export.google_signin.CLIENT_FILE).unlink()
+    assert run(w) == 0
+    assert w.calls == ["claude test", "claude", "review", "scrub", "push", "clean-history"]
+    text = "\n".join(w.said)
+    assert "because your team file has no Google client. Ask the project team" in text
+    assert "Not fetched on this export: 1 Google Doc(s)" in text
+    assert "google-client.json" not in text  # the producer's step is to ask, not to find files
+
+
+def test_without_a_google_client_the_canvases_still_get_their_round(world):
+    w = world(["y", "", "push"])
+    w.docs = ["FAKE-doc-id-0000000000001"]
+    w.approve_at_review = [{"F0FAKE001"}]
+    (w.home / export.google_signin.CLIENT_FILE).unlink()
+    assert run(w) == 0
+    assert w.calls[2:6] == ["review", "claude", "review", "scrub"]
+    assert "google sign-in" not in w.calls and "google fetch" not in w.calls
+    assert "1 approved canvas(es) and 0 Google Doc(s)" in w.asked[1]
+
+
+def test_must_refuse_165_1_a_doc_not_fetched_is_never_scrubbed_or_counted(world):
+    # Without the client check, the fetch runs, leaves a clean copy, and the scrub takes it.
+    w = world(["y", "push"])
+    doc = "FAKE-doc-id-0000000000001"
+    w.docs = [doc]
+    w.config = a_config(w.data.parent, google_docs=(doc,))
+    (w.home / export.google_signin.CLIENT_FILE).unlink()
+    assert run(w) == 0
+    assert "google fetch" not in w.calls and not w.fetched
+    found, _ = export.scrub_run.sources(w.config)
+    assert not [s for s in found if s.kind.startswith("google-doc")]
+    assert not any("Fetched" in s for s in w.said)
+    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
+
+
+def test_a_failed_google_sign_in_is_said_and_the_export_goes_on(world, monkeypatch):
+    w = world(["y", "", "push"])
+    w.docs = ["FAKE-doc-id-0000000000001"]
+
+    def sign_in(listed=()):
+        w.calls.append("google sign-in")
+        raise export.google_signin.SignInError("No answer from the sign-in page: it timed out.")
+
+    monkeypatch.setattr(export.google_signin, "sign_in", sign_in)
+    assert run(w) == 0
+    assert w.calls[2:6] == ["review", "google sign-in", "review", "scrub"]
+    assert "google fetch" not in w.calls and "push" in w.calls
+    text = "\n".join(w.said)
+    assert "it timed out" in text and "goes on without the docs" in text
+    assert "Not fetched on this export: 1 Google Doc(s)" in text
+
+
+def test_a_fetch_that_fails_twice_is_said_and_the_export_goes_on(world, monkeypatch):
+    w = world(["y", "", "push"])
+    w.docs = ["FAKE-doc-id-0000000000001"]
+
+    def collect(config):
+        w.calls.append("google fetch")
+        raise export.google_signin.SignInError("Google didn't accept the sign-in.")
+
+    monkeypatch.setattr(export.google_fetch, "collect", collect)
+    assert run(w) == 0
+    assert w.calls.count("google fetch") == 2  # once more after a new sign-in, then on
+    assert "scrub" in w.calls and "push" in w.calls
+    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
+
+
+def test_a_network_error_in_the_google_step_shows_only_its_type(world, monkeypatch):
+    w = world(["y", "", "push"])
+    w.docs = ["FAKE-doc-id-0000000000001"]
+
+    def sign_in(listed=()):
+        raise OSError("/made/up/path/FAKE-doc-id-0000000000001")
+
+    monkeypatch.setattr(export.google_signin, "sign_in", sign_in)
+    assert run(w) == 0
+    text = "\n".join(w.said)
+    assert "The Google step stopped on OSError" in text and "/made/up/path" not in text
+    assert "scrub" in w.calls
+
+
+def test_a_folder_that_cant_hold_a_sign_in_skips_the_docs_and_goes_on(world, monkeypatch):
+    def refused():
+        raise export.google_signin.SignInError("That folder is synced, so it can't be kept there.")
+
+    w = world(["y", "push"])
+    w.docs = ["FAKE-doc-id-0000000000001"]
+    monkeypatch.setattr(export.google_signin, "signin_home", refused)
+    assert run(w) == 0
+    assert "google sign-in" not in w.calls and "scrub" in w.calls
+    assert any("synced" in s for s in w.said)
+
+
+def test_fetched_docs_dont_show_as_not_fetched(world):
+    w = world(["y", "", "push"])
+    w.docs = ["FAKE-doc-id-0000000000001"]
+    assert run(w) == 0
+    assert not any("Not fetched" in s for s in w.said)
 
 
 def test_the_rounds_stop_after_three(world):
@@ -287,6 +427,23 @@ def test_the_rounds_stop_after_three(world):
     assert w.calls.count("review") == 4
     assert w.calls.count("claude") == 4  # the export, then three rounds
     assert any("That's 3 rounds" in s for s in w.said)
+
+
+def test_docs_left_at_the_last_round_are_counted_as_not_fetched(world, monkeypatch):
+    w = world(["y", "", "", "", "push"])
+    w.approve_at_review = [{"F0FAKE001"}, {"F0FAKE002"}, {"F0FAKE003"}, {"F0FAKE004"}]
+    original = w.review
+
+    def review_that_lists_a_doc_last(config, *rest, **options):
+        code = original(config, *rest, **options)
+        if w.calls.count("review") == 4:
+            w.docs = ["FAKE-doc-id-0000000000001"]
+        return code
+
+    monkeypatch.setattr(export.review, "run_review", review_that_lists_a_doc_last)
+    assert run(w) == 0
+    assert "google fetch" not in w.calls
+    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
 
 
 def test_a_canvas_that_stays_unread_isnt_tried_again(world):
@@ -394,11 +551,13 @@ def test_the_review_is_the_reviews_own_code_with_its_own_terminal_check(world, m
     w = world(["y", "n", "push"])  # n: don't try the review again
     seen = []
     monkeypatch.setattr(
-        export.review, "run_review", lambda c, *r: seen.append(r) or real_run_review(c)
+        export.review,
+        "run_review",
+        lambda c, *r, **o: seen.append((r, o)) or real_run_review(c, **o),
     )
     monkeypatch.setattr(export.review, "in_terminal", lambda *streams: False)
     assert run(w) == 1  # review refuses outside a terminal, and export stops on it
-    assert seen == [()]
+    assert seen == [((), {"under_export": True})]
     assert "scrub" not in w.calls
 
 

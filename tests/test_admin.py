@@ -237,6 +237,22 @@ def test_the_google_client_may_be_left_out(out):
     assert set(data) == {"format", "version", "bucket", "folder", "project", "store_key"}
 
 
+def test_without_a_google_client_the_team_block_warns_the_docs_cant_be_fetched(out):
+    # #165: the producer's export skips the Google Docs without a client, so the team hears it.
+    _, _, _, said = run(team(out, google_client=None))
+    team_block = said.index("FOR YOU (the project team)")
+    send = said.index("SEND TO THE PRODUCER, privately (never in a repo, Issue, PR or channel)")
+    mine = "\n".join(said[team_block:send])
+    assert "No --google-client given" in mine
+    assert "can't fetch Google Docs" in mine and "google-client.json" in mine
+    assert "No --google-client given" not in "\n".join(said[send:])
+
+
+def test_with_a_google_client_there_is_no_warning(out):
+    _, _, _, said = run(team(out))
+    assert not any("No --google-client given" in line for line in said)
+
+
 # --- the texts (#150, items 1, 3, 4 and 6; must refuse 19 to 21) -----------------------------
 
 # The agreed texts, copied here from the sign-up procedure doc ("Message texts"), with the one
