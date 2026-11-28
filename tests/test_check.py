@@ -677,8 +677,8 @@ def test_a_listed_channel_with_no_notice_is_a_fix_line(tmp_path):
     assert len(fixes) == 1
     assert not fixes[0].ok
     assert fixes[0].detail.startswith("Channel 3 in slack_channels (other-channel) has no notice")
-    assert "uv run diffdata setup" in fixes[0].detail
-    assert "answer y to Change it" in fixes[0].detail
+    assert "uv run diffdata settings" in fixes[0].detail
+    assert "answer y to Change something" in fixes[0].detail
     assert NOTICE not in fixes[0].detail
     shown = "\n".join(check.lines(items))
     assert "  FIX  Notice" in shown

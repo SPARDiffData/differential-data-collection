@@ -19,7 +19,10 @@ tells it, and it then ends with the line to type to come back here instead of co
 (#159). When Claude ends its turn with that line, /slack-export's Stop hook (`discover slack
 finished`, claude_finished() here, in the command's frontmatter, so only in a session that
 ran it) leaves a mark in a folder this export made for that one
-Claude Code, and the export closes it (#161). The hook does nothing without DIFFDATA_EXPORT,
+Claude Code, and the export closes it (#161). The mark file holds Claude's last message,
+which the export prints after closing it, under "Claude's last message:", then its own next
+step (#163): closing Claude clears its screen, and a stop's reason is in that message. The
+hook does nothing without DIFFDATA_EXPORT,
 or when Claude's last line is anything else, such as a question; Claude Code doesn't run Stop
 hooks while it waits on a permission prompt. If the mark never comes (an older Claude Code
 without the hook's last_assistant_message), the producer types /exit as before. After Claude
@@ -49,6 +52,10 @@ What it refuses (#128, must-refuse list, approved on 2026-11-26):
 And #161's (approved on 2026-11-28): the Stop hook acts only under DIFFDATA_EXPORT, only on
 the Claude Code the export started, and never while Claude waits for the person (4); and
 clean-history after a stop keeps its own refusals and typed yes (5).
+
+And #163's (approved on 2026-11-28): the message printed after closing Claude is only the
+hook's last_assistant_message, written in the mark file when the mark was left (the closing
+line matched). Nothing else from Claude's session is read or printed.
 """
 
 import json
@@ -58,6 +65,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -108,6 +116,9 @@ CLOSING_LINES = frozenset(
 POLL_SECONDS = 0.25
 GRACE_SECONDS = 1.0  # after the mark, so the last line is on screen before Claude closes
 CLOSE_SECONDS = 5.0  # for Claude to close itself before it's killed
+# The most of Claude's last message the hook writes, and the export reads back (#163).
+MESSAGE_LIMIT = 20_000
+LAST_MESSAGE = "Claude's last message:"
 ROUNDS = 3
 NOT_A_TERMINAL = (
     "run `uv run diffdata export` yourself, in your own terminal, with Claude Code closed. "
@@ -165,10 +176,11 @@ def claude_command() -> list[str] | None:
     return None
 
 
-def start_claude(argv: list[str]) -> None:
+def start_claude(argv: list[str]) -> str | None:
     """Claude Code, in this terminal and the repo folder, until it has finished: the Stop
     hook's mark closes it, or the producer types /exit. Only its environment gets EXPORT_ENV
-    and DONE_ENV: this process's own stays as it was."""
+    and DONE_ENV: this process's own stays as it was. Returns Claude's last message from the
+    mark (#163), or None if there's no mark."""
     with tempfile.TemporaryDirectory(prefix=DONE_PREFIX) as folder:
         done = Path(folder) / DONE_NAME
         env = {**os.environ, EXPORT_ENV: "1", DONE_ENV: str(done)}
@@ -182,6 +194,41 @@ def start_claude(argv: list[str]) -> None:
             close(child)
             restore_terminal(saved)
             raise
+        return read_mark(done)
+
+
+def read_mark(done: Path) -> str | None:
+    """Claude's last message, as the Stop hook wrote it in the mark (#163, must-refuse 1),
+    its last MESSAGE_LIMIT characters at most; None if there's no mark or it can't be read. Nothing
+    else from Claude's session is read."""
+    try:
+        with done.open("rb") as file:
+            raw = file.read(MESSAGE_LIMIT * 4)
+    except OSError:
+        return None
+    return raw.decode("utf-8", errors="replace")[-MESSAGE_LIMIT:]
+
+
+def shown_message(message: str) -> list[str]:
+    """Claude's last message as the export prints it: each line indented, with control
+    characters (which a terminal could act on) shown as "?", blank lines at either end
+    dropped, and the closing line left out: Claude has closed by then."""
+    lines = [
+        "".join(
+            " " if c == "\t" else "?" if unicodedata.category(c).startswith("C") else c
+            for c in line
+        ).rstrip()
+        for line in message.splitlines()
+    ]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    if lines and lines[-1].strip("`*_ ") in CLOSING_LINES:
+        lines.pop()
+        while lines and not lines[-1]:
+            lines.pop()
+    return [f"  {line}" if line else "" for line in lines]
 
 
 def wait_or_close(child: subprocess.Popen, done: Path) -> bool:
@@ -211,7 +258,8 @@ STILL_RUNNING = (
 def close(child: subprocess.Popen) -> None:
     """End the Claude Code this started. On macOS and Linux, SIGTERM first, to it and to the
     processes it started (found with pgrep before the signal, #162), so it can put the
-    terminal back; then SIGKILL to any still running after CLOSE_SECONDS. If any survive
+    terminal back; then SIGKILL to any still running after CLOSE_SECONDS, and only to those
+    (#163). If any survive
     that, one line says what to do. On Windows, which has no such signal for a console
     program, taskkill ends it with any process it started (a claude.cmd's node, say)."""
     if child.poll() is not None:
@@ -242,7 +290,9 @@ def close(child: subprocess.Popen) -> None:
     while any(alive(pid) for pid in family) and time.monotonic() < deadline:
         time.sleep(POLL_SECONDS)
     for pid in family:
-        signal_pid(pid, signal.SIGKILL)
+        # Only to one still running: an ended one's number may be another process's by now.
+        if alive(pid):
+            signal_pid(pid, signal.SIGKILL)
     time.sleep(min(POLL_SECONDS, 0.5) if family else 0)
     if any(alive(pid) for pid in family):
         print(STILL_RUNNING)
@@ -351,8 +401,10 @@ def claude_finished(payload: bytes, environ=None) -> int:
     mark only when all of these hold, and otherwise does nothing: DIFFDATA_EXPORT is set, so
     `diffdata export` started this Claude Code; DONE_ENV names a DONE_NAME file in a folder
     the export made; and Claude's message ends as /slack-export ends it once it's done or
-    stopped (finished_message()), never with a question. It never closes anything itself:
-    the export closes only the process it started. Always 0, so it can't stop Claude."""
+    stopped (finished_message()), never with a question. The mark file holds that message
+    (#163): it's /slack-export's closing message, written to be shared, with counts only. It
+    never closes anything itself: the export closes only the process it started. Always 0,
+    so it can't stop Claude."""
     environ = os.environ if environ is None else environ
     if environ.get(EXPORT_ENV) != "1":
         return 0
@@ -370,11 +422,29 @@ def claude_finished(payload: bytes, environ=None) -> int:
         return 0
     if not finished_message(message):
         return 0
-    try:
-        done.touch(exist_ok=True)
-    except OSError:
-        pass
+    # The end is kept: the stop's reason and the closing line are there.
+    write_mark(done, message[-MESSAGE_LIMIT:])
     return 0
+
+
+def write_mark(done: Path, message: str) -> None:
+    """Leave the mark with the message in it, in one step: a file written beside it, then
+    moved into place, so the export never reads half of it."""
+    temp = None
+    try:
+        handle, temp = tempfile.mkstemp(dir=done.parent, prefix=".mark-")
+        # errors="replace": a message Claude Code passes with a lone surrogate still writes.
+        with os.fdopen(handle, "w", encoding="utf-8", errors="replace", newline="\n") as file:
+            file.write(message)
+        os.replace(temp, done)
+    except (OSError, ValueError):  # the hook always ends with 0
+        pass
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
 
 
 def finished_message(message: str) -> bool:
@@ -508,12 +578,18 @@ def slack(
         "Claude Code may ask you to sign in the first time. Use the same Claude account as your "
         "Claude app: your Slack connector is on that account."
     )
-    claude([*command, prompt])  # waited for: Claude has ended when this returns (item 6)
+    # Waited for: Claude has ended when this returns (item 6).
+    last = claude([*command, prompt])
+    shown = shown_message(last) if isinstance(last, str) else []
+    if shown:
+        # Closing Claude cleared its screen, so its last message is shown again here (#163).
+        say("\n" + "\n".join([LAST_MESSAGE, *shown]))
     if not built_since(data, started, test):
         what = "The test run" if test else "The export"
+        where = "above " if shown else ""
         say(
             f"\n{what} didn't finish, so the export stops here. Nothing was uploaded. Claude's "
-            "last message says why: send it to the project team as it is."
+            f"last message {where}says why: send it to the project team as it is."
         )
         drop_typed_ahead()
         history.offer(ask, say, data=data)  # its own typed yes and refusals (must-refuse 5)

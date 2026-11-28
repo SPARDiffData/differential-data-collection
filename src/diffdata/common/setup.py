@@ -1,13 +1,19 @@
 """`diffdata setup` (ENG-1, CON-1, STO-1). Plans: Issue #130, and the team file from #132.
 
 Setup runs in the producer's own terminal and writes ~/.diffdata/config.toml for them. On a
-first run it asks only for the channels (and the workspace address, if no channel link gives
-it) and each channel's notice link (revision 6), chooses the data folder and a made-up
-handle, and shows everything on one screen: y writes it, n stops, and c asks each question
-in turn (revision 5 of #130). A re-run asks each question in turn, as before. It takes the team
-values (bucket, folder, project), the store key and the Google client file from the team
-file the project team sends, makes the data folder, and puts the key and the client file in
-place. So nobody edits TOML by hand, or saves a key by hand.
+first run (#163) it asks only the channel question, and the notice question for each channel
+given without a notice link; the workspace address only if no link gives it. Pasting a
+channel there is the producer's opt-in. Everything else is a default taken without asking:
+the team file's values, the default data folder, a made-up handle, and sending copies not
+approved for release. It shows what it writes, writes it with no summary question, and ends
+with the line that shows or changes the settings (`diffdata settings`) and the two export
+lines. A re-run with settings in place says so, points to `diffdata settings`, and changes
+nothing. `diffdata settings` shows the settings, then asks "Change something? [y/N]": y asks
+each question in turn, with the current values as the defaults, and shows every change before
+a typed yes writes it (change()). Setup takes the team values (bucket, folder, project), the
+store key and the Google client file from the team file the project team sends, makes the
+data folder, and puts the key and the client file in place. So nobody edits TOML by hand, or
+saves a key by hand.
 
 The team file is JSON, written by the project team (later by `diffdata admin add-team`):
 
@@ -30,10 +36,12 @@ in place of their name. Setup makes one up from the project name and 4 random ch
 never reads the computer's user name, the Slack name or the Git name for it.
 
 What setup refuses (the plan's must-refuse list, approved on #130 and #132; 15 to 18 as
-reworded for the team file, and 16 as Lachlan changed it, approved on 2026-11-25):
+reworded for the team file, 16 as Lachlan changed it, approved on 2026-11-25, and again on
+#163, approved on 2026-11-28). "A change" is `diffdata settings` after y:
   1   to run unless its input and output are a terminal a person types in
   2   to overwrite a config without a typed yes; it keeps the old one as config.toml.bak, and
-      replaces an old .bak only on a second yes
+      replaces an old .bak only on a second yes. A first run writes only where there's no
+      config, and stops if one appeared while it waited; a re-run of setup writes none
   3   to drop a setting: every key it doesn't ask about stays as it was (slack_opted_out above
       all), checked by reading the new text back
   4   to write a file that load_config() or the push's own checks refuse
@@ -51,11 +59,12 @@ reworded for the team file, and 16 as Lachlan changed it, approved on 2026-11-25
   14  to change a saved handle by itself
   15  to take team values from anywhere but the team file the producer gives, or the
       existing config.toml
-  16  to use team values without showing them first and getting a typed yes. On a first
-      run, the yes on the summary screen counts, since the screen shows the team values and
-      where they come from. Every question takes only the answers it lists (y or n, also
-      typed as yes or no; y, n or c on the summary screen): Enter alone, or any other
-      answer, asks again
+  16  to use team values without showing them first and getting the producer's opt-in. On a
+      first run, the channel answer itself is that opt-in (#163, replacing the typed y on
+      the summary screen, at Lachlan's request on 2026-11-28): the team values, and where
+      they come from, are shown before they're written. On a change, "Use these?" and the
+      write need a typed yes. Every safety question takes only the answers it lists (y or n,
+      also typed as yes or no): Enter alone, or any other answer, asks again
   17  a direct message or a group DM as a channel (CON-5); the save hook also refuses a read
       of a group DM (discover/slack_inbox.py)
   18  to print anything from the store key or the Google client file in a team file, to put
@@ -64,11 +73,11 @@ reworded for the team file, and 16 as Lachlan changed it, approved on 2026-11-25
       2026-11-27), but never before its store key, and its Google client file if it has one,
       are saved and read back the same from ~/.diffdata/, never when what's at the path setup
       was given isn't one plain file (a link, a folder, a file with a second hard link) or
-      no longer holds that key, and never when the answer to Change it was n, since its
-      team values weren't used. If deleting fails, setup says so and goes on
+      no longer holds that key, and never on a re-run of setup with settings in place,
+      since its team values weren't used (#163). If deleting fails, setup says so and goes on
   19  to write a value the producer hasn't seen: every value setup chose by itself (data
-      folder, workspace, team values, handle) is on the summary screen before the yes, with
-      the pseudonym line (revision 5, approved on 2026-11-25)
+      folder, workspace, team values, handle, send_not_approved) is on the summary screen
+      before it's written, with the pseudonym line (revision 5, approved on 2026-11-25)
 
 Each channel's notice link (revision 6, approved on 2026-11-25), after the channels question:
   20  to write "none" by itself: Enter leaves the entry out; only a typed none writes it
@@ -79,18 +88,30 @@ Each channel's notice link (revision 6, approved on 2026-11-25), after the chann
   23  to read Slack or anything online to check a link: the check is offline, from the
       link's own parts
   24  to write a notice entry the producer hasn't seen: each channel's notice line is on the
-      summary screen before the yes
+      summary screen before it's written
 
-send_not_approved (#150, item 5, approved on 2026-11-26), asked on every run that writes.
-25 to 27 here are #150's must-refuse 1 to 3, with 25 and 26 as #161 changed them (approved on
-2026-11-28: Enter takes y, with one plain sentence on what it means):
-  25  to write "yes" unless it's typed, or Enter when there's no answer yet, or Enter when
-      the value shown is exactly "yes"; any other value ("no", "No", false, "") gets no
-      default, and any other answer asks again; the answer is on the summary screen before
-      the write, which still needs its typed y (16)
-  26  to change an existing value without a typed answer: a re-run shows it; Enter keeps
+send_not_approved (#150, item 5, approved on 2026-11-26), asked on a change. A first run
+takes "yes" without asking, as #163's plan decided (approved on 2026-11-28), and shows it on
+the summary screen before it's written (19). 25 to 27 here are #150's must-refuse 1 to 3,
+with 25 and 26 as #161 changed them (approved on 2026-11-28: Enter takes y, with one plain
+sentence on what it means):
+  25  on a change, to write "yes" unless it's typed, or Enter when there's no answer yet, or
+      Enter when the value shown is exactly "yes"; any other value ("no", "No", false, "")
+      gets no default, and any other answer asks again; the answer is on the summary screen
+      before the write, which still needs its typed y (16)
+  26  to change an existing value without a typed answer: a change shows it; Enter keeps
       only "yes", and anything else needs a typed y or n; nothing else changes with it
   27  to write anything but "yes" or "no"
+
+#163's (approved on 2026-11-28):
+  28  to write settings without a channel the producer pasted or typed: an empty answer to
+      the channel question writes nothing
+  29  to leave out the notice question for a channel given without a notice link, or to set
+      "none" by itself (20)
+  30  to apply a team file's values that don't match the existing settings without a
+      question: a re-run of setup never applies them, and asks before putting the team
+      file's key in place; a change applies them only after "Use these?" n and the team
+      file, then a typed yes
 """
 
 import json
@@ -143,7 +164,17 @@ NOT_A_TERMINAL = (
     "Terminal or PowerShell and run it there. Nothing was written."
 )
 NOTHING_WRITTEN = "Nothing was written."
-NEXT_STEP = "Setup is done. After day 7, when the project team tells you, run:"
+SETTINGS_COMMAND = "uv run diffdata settings"
+DONE = f"Setup is done. To see or change your settings: {SETTINGS_COMMAND}"
+NEXT_STEP = "After day 7, when the project team tells you, run:"
+ALREADY = (
+    "You have settings already, in {path}, so setup changed nothing. To see or change them: "
+    f"{SETTINGS_COMMAND}"
+)
+NO_CHANNEL = (
+    "No channel given, so setup wrote nothing. Run it again when you have the notice's link: "
+    "uv run diffdata setup <team file>"
+)
 CHANNELS_HELP = (
     "Which Slack channels should diffdata collect? Listing a channel is your opt-in. For each "
     "channel, paste the link of the notice you pinned in it (the notice's menu, Copy link). "
@@ -427,13 +458,13 @@ def toml_value(value, where: str) -> str:
     # Setup never drops a setting, so one it can't write again stops it instead.
     raise SetupError(
         f"Setup can't keep {where} as it is in your config.toml. Change it there by hand, or "
-        f"move the file away and run setup again. {NOTHING_WRITTEN}"
+        f"move the file away and try again. {NOTHING_WRITTEN}"
     )
 
 
 TABLE_ORDER = ("sources", "local", "store")
 HEADER = """\
-# diffdata settings, written by `diffdata setup`. Run it again to change them.
+# diffdata settings, written by `diffdata setup`. To change them: uv run diffdata settings
 # Listing a channel under slack_channels is your opt-in to collecting it (CON-1).
 # producer is a pseudonym: it labels your copies in the shared store instead of your name.
 # Never commit this file, and never open it in an AI tool.
@@ -465,13 +496,13 @@ def read_raw(path: Path) -> dict:
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         raise SetupError(
             f"{path} can't be read as TOML, so setup can't keep its settings. Fix it by hand, or "
-            f"move it away, then run setup again. {NOTHING_WRITTEN}"
+            f"move it away, then try again. {NOTHING_WRITTEN}"
         ) from None
     for table in TABLE_ORDER:
         if table in raw and not isinstance(raw[table], dict):
             raise SetupError(
                 f"[{table}] in {path} isn't a section of settings. Fix it by hand, or move the "
-                f"file away, then run setup again. {NOTHING_WRITTEN}"
+                f"file away, then try again. {NOTHING_WRITTEN}"
             )
     return raw
 
@@ -485,20 +516,20 @@ def write_config(settings: Path, raw: dict, prompter: Prompter) -> bool:
     if settings.is_symlink():
         raise SetupError(
             f"{settings} is a link. Setup writes only a plain config.toml: replace the link "
-            f"with the file itself, then run setup again. {NOTHING_WRITTEN}"
+            f"with the file itself, then try again. {NOTHING_WRITTEN}"
         )
     if settings.exists():
         backup = folder / BACKUP_NAME
         if backup.is_symlink() or (backup.exists() and not backup.is_file()):
             # Copying onto a link would write over the file it points to.
             raise SetupError(
-                f"{backup} is a link or a folder, not a plain file. Move it away, then run "
-                f"setup again. {NOTHING_WRITTEN}"
+                f"{backup} is a link or a folder, not a plain file. Move it away, then try "
+                f"again. {NOTHING_WRITTEN}"
             )
         if backup.exists() and not prompter.yes(
             f"There's an older {BACKUP_NAME}. Replace it with a copy of the current config.toml?"
         ):
-            prompter.say(f"{NOTHING_WRITTEN} Move {backup} away to keep it, then run setup again.")
+            prompter.say(f"{NOTHING_WRITTEN} Move {backup} away to keep it, then try again.")
             return False
         # A private copy first, then one move: the old backup is never gone before the new
         # one is in place, and no one else can read it on the way.
@@ -659,7 +690,6 @@ def config_step(
     raw: dict,
     picker: Callable[[str], Path | None],
     choose: Callable[[str], str],
-    written: bool = True,
 ) -> tuple[dict, TeamFile | None]:
     """Ask, and return the new settings (`raw` with only setup's keys changed) and the team
     file used, if any."""
@@ -676,7 +706,7 @@ def config_step(
     channels, space, pasted = channels_and_workspace(
         prompter, keep, old_space if isinstance(old_space, str) else "", always_ask=True
     )
-    notices = notices_step(prompter, channels, space, notice_table(sources), pasted)
+    notices, _ = notices_step(prompter, channels, space, notice_table(sources), pasted)
 
     prompter.say(PSEUDONYM)
     try:
@@ -689,7 +719,7 @@ def config_step(
         f"Producer handle [Enter for {handle_default}]: ",
         lambda t: check_handle(t if t.strip() else handle_default),
     )
-    send = not_approved_step(prompter, store, written)
+    send = not_approved_step(prompter, store)
     return with_answers(raw, channels, space, folder, values, handle, notices, send), team
 
 
@@ -698,18 +728,26 @@ def notice_table(sources: dict) -> dict:
     if not isinstance(table, dict):
         raise SetupError(
             f"slack_notices in your config.toml isn't a table of channels and notice links. Fix "
-            f"it by hand, or move the file away, then run setup again. {NOTHING_WRITTEN}"
+            f"it by hand, or move the file away, then try again. {NOTHING_WRITTEN}"
         )
     return table
 
 
-def ask_channels(prompter: Prompter, keep: str) -> tuple[list[str], str | None, dict[str, str]]:
+class NoChannels(Exception):
+    """A first run's channel question was answered with nothing: setup writes nothing."""
+
+
+def ask_channels(
+    prompter: Prompter, keep: str, empty_stops: bool = False
+) -> tuple[list[str], str | None, dict[str, str]]:
     """The channels, the workspace their links are from (None if none was a link), and the
     notice links pasted for them (#156). `keep` is the current list, kept on Enter; "" if
-    there is none."""
+    there is none. With empty_stops, an empty answer raises NoChannels (#163, must-refuse 28)."""
     prompter.say(CHANNELS_HELP)
 
     def channels_or_keep(text: str):
+        if empty_stops and not text.strip():
+            raise NoChannels
         chosen = text if text.strip() or not keep else keep
         channels, space = parse_channels(chosen)
         # Only links typed now are notices: Enter keeps the saved list, and a message link
@@ -732,8 +770,8 @@ def ask_channels(prompter: Prompter, keep: str) -> tuple[list[str], str | None, 
     for entry in typed:
         # Typed, not from a link: it could be a name in capitals that happens to hold a digit.
         prompter.say(
-            f"{entry} is stored as a channel ID. If it's a channel's name, run setup again and "
-            "type it in lowercase."
+            f"{entry} is stored as a channel ID. If it's a channel's name, run "
+            f"{SETTINGS_COMMAND}, answer y to Change something, and type it in lowercase."
         )
     return channels, link_space, pasted
 
@@ -843,7 +881,17 @@ def check_notice(text: str, entry: str, space: str, others: dict[str, str]) -> s
             "That isn't a link to a Slack message (https://<workspace>.slack.com/archives/C.../"
             "p...). Use Copy link on the pinned notice itself, not a reply to it."
         )
-    if not value.startswith(f"{space}/"):
+    if not space:
+        # A first run with channel names only (#163): the first notice link gives the
+        # workspace, with the same check as a typed address.
+        try:
+            parse_workspace(f"https://{value.split('/')[2]}")
+        except SetupError:
+            raise SetupError(
+                "That link's workspace isn't a Slack workspace address (like "
+                "https://example.slack.com). Copy the link of the notice pinned in this channel."
+            ) from None
+    elif not value.startswith(f"{space}/"):
         raise SetupError(
             f"That link is from another workspace, not {space}. Copy the link of the notice "
             "pinned in this channel."
@@ -867,11 +915,13 @@ def notices_step(
     space: str,
     table: dict,
     pasted: dict[str, str] | None = None,
-) -> dict:
+) -> tuple[dict, str]:
     """Each listed channel's notice (revision 6). Returns slack_notices with only the typed
     answers changed: every other entry, for a listed channel or not, stays (must-refuse 22),
     and Enter writes nothing new (must-refuse 20). A channel whose notice link was pasted at
-    the channel question (`pasted`, #156) takes that link, and isn't asked."""
+    the channel question (`pasted`, #156) takes that link, and isn't asked. Also returns the
+    workspace: `space`, or, when that's "" (a first run with channel names only, #163), the
+    first notice link's, then "" if every answer was none or Enter."""
     pasted = pasted or {}
     new = dict(table)
     known: dict[str, str] = {}
@@ -902,10 +952,14 @@ def notices_step(
             answer = ask_until(
                 prompter,
                 NOTICE_QUESTION.format(enter=enter),
-                lambda t, e=entry, o=others: check_notice(t, e, space, o) if t.strip() else None,
+                lambda t, e=entry, o=others, w=space: (
+                    check_notice(t, e, w, o) if t.strip() else None
+                ),
             )
         if answer is None:
             continue
+        if not space and NOTICE_LINK.fullmatch(answer):
+            space = f"https://{answer.split('/')[2]}"
         old_link = linked_channel(found[1]) if found else None
         new[found[0] if found else entry] = answer
         if old_link and not CHANNEL_ID.fullmatch(entry) and linked_channel(answer) == old_link:
@@ -927,7 +981,7 @@ def notices_step(
             known[entry] = linked
         elif not CHANNEL_ID.fullmatch(entry):
             known.pop(entry, None)
-    return new
+    return new, space
 
 
 def name_keys(table: dict, entry: str) -> list[str]:
@@ -975,7 +1029,7 @@ def with_answers(
     return new
 
 
-def not_approved_step(prompter: Prompter, store: dict, written: bool = True) -> str:
+def not_approved_step(prompter: Prompter, store: dict) -> str:
     """send_not_approved (#150, item 5; must-refuse 25 to 27, as #161 changed them). Enter
     means yes only when there's no answer yet, or the one shown is exactly "yes". Any other
     value shown ("no", "No", false, "") gets no default: only a typed y or n answers. y, yes,
@@ -984,8 +1038,7 @@ def not_approved_step(prompter: Prompter, store: dict, written: bool = True) -> 
     present = "send_not_approved" in store
     current = store.get("send_not_approved")
     if present:
-        where = "Your config.toml says" if written else "You answered"
-        prompter.say(f"{where}: {printable(str(current))}.")
+        prompter.say(f"Your config.toml says: {printable(str(current))}.")
     enter = not present or (isinstance(current, str) and current == "yes")
     shown = "[Y/n]" if enter else "[y/n]"
     again = "Please type y or n, or press Enter for y." if enter else "Please type y or n."
@@ -1005,9 +1058,14 @@ def quick_step(
     team: TeamFile | None,
     picker: Callable[[str], Path | None],
     choose: Callable[[str], str],
-) -> tuple[dict, TeamFile]:
-    """A first run (revision 5): ask only what setup can't choose, and choose the rest. The
-    summary screen shows it all before anything is written (must-refuse 16 and 19)."""
+) -> tuple[dict, TeamFile] | None:
+    """A first run (#163): the channel question is the only one, and the notice question for
+    each channel given without a notice link (must-refuse 29). Pasting a channel there is the
+    producer's opt-in; everything else is the default, taken without asking: the team file's
+    values, the default data folder, a made-up handle and send_not_approved "yes". Asked only
+    when setup can't choose: the team file if none was given, a data folder if the default is
+    refused, and the workspace if no link gives it. None if the channel answer was empty, so
+    nothing is written (must-refuse 28)."""
     if team is None:
         team = ask_team_file(prompter, picker)
     try:
@@ -1018,11 +1076,23 @@ def quick_step(
     except (UnsafeDataDirError, SetupError):
         # folder_step says why, and asks.
         folder = folder_step(prompter, picker, DEFAULT_DATA_DIR)
-    channels, space, pasted = channels_and_workspace(prompter, "", "", always_ask=False)
-    notices = notices_step(prompter, channels, space, {}, pasted)
-    send = not_approved_step(prompter, {})
+    while True:
+        try:
+            channels, link_space, pasted = ask_channels(prompter, "", empty_stops=True)
+        except NoChannels:
+            return None
+        try:
+            space = parse_workspace(link_space) if link_space else ""
+        except SetupError as e:
+            prompter.say(f"{e} Give the channels again.")
+            continue
+        break
+    notices, space = notices_step(prompter, channels, space, {}, pasted)
+    if not space:
+        space = ask_workspace(prompter, None, "")
     handle = new_handle(team.values["project"], choose)
-    return with_answers({}, channels, space, folder, team.values, handle, notices, send), team
+    new = with_answers({}, channels, space, folder, team.values, handle, notices, "yes")
+    return new, team
 
 
 def key_step(prompter: Prompter, folder: Path) -> None:
@@ -1031,7 +1101,8 @@ def key_step(prompter: Prompter, folder: Path) -> None:
     if not key.exists() and not key.is_symlink():
         prompter.say(
             f"There's no store key at {key} yet. It comes in the team file: run "
-            "`uv run diffdata setup <team file>`. `diffdata push` won't run until it's there."
+            "`uv run diffdata setup <team file>` and answer y to put it in place. "
+            "`diffdata push` won't run until it's there."
         )
         return
     try:
@@ -1210,7 +1281,8 @@ def install_team_file(
     if not delete:
         prompter.say(
             f"Kept the team file at {printable(team.path)}: setup didn't use its team values, "
-            f"and you may need it to run setup again. {saved}"
+            f"and you may need it to use them later ({SETTINGS_COMMAND}, then n to Use these). "
+            f"{saved}"
         )
         return
     if not still_the_team_file(team):
@@ -1303,7 +1375,7 @@ def show_summary(
     old one too (#156, must-refuse 4)."""
     store = new["store"]
     prompter.say("")
-    prompter.say(f"Setup will write this to {settings}:" if first else "You chose:")
+    prompter.say(f"Setup writes this to {settings}:" if first else "You chose:")
     channels = new["sources"]["slack_channels"]
     prompter.say(f"  Channels:         {', '.join(shown_channel(e) for e in channels)}")
     table = new["sources"].get(NOTICES_KEY, {})
@@ -1354,10 +1426,14 @@ def show_summary(
 
 
 SETTINGS_CHANGE = (
-    "To change them, run `uv run diffdata setup` in your own terminal and answer y to Change "
-    "it: it asks each question in turn, with your answers as the defaults, and shows every "
-    "change before it writes."
+    "To change them, answer y to Change something: it asks each question in turn, with your "
+    "settings as the defaults, and shows every change before it writes."
 )
+SETTINGS_ELSEWHERE = (
+    f"To change them, run `{SETTINGS_COMMAND}` in your own terminal and answer y to Change "
+    "something."
+)
+CHANGE_QUESTION = "Change something? [y/N] "
 SETTINGS_BY_HAND = (
     "Canvases, Google Docs and opted-out people aren't asked by setup: change them by editing "
     "{path} (config.example.toml in the repo says what each one is)."
@@ -1412,10 +1488,7 @@ def show_settings(say: Callable[[str], None] = print) -> int:
     sources, local, store = (raw.get(key, {}) for key in ("sources", "local", "store"))
     listed = sources.get("slack_channels", [])
     if not isinstance(listed, list):
-        say(
-            f"diffdata settings: slack_channels in {printable(path)} isn't a list. Fix it, or "
-            "run `uv run diffdata setup` again."
-        )
+        say(f"diffdata settings: slack_channels in {printable(path)} isn't a list. Fix it by hand.")
         return 1
     table = sources.get(NOTICES_KEY, {})
     table = table if isinstance(table, dict) else {}
@@ -1452,19 +1525,39 @@ def show_settings(say: Callable[[str], None] = print) -> int:
         f"  Also:             {count('slack_opted_out')} opted-out people, "
         f"{count('slack_canvases')} canvases, {count('google_docs')} Google Docs listed"
     )
-    say(SETTINGS_CHANGE)
     say(SETTINGS_BY_HAND.format(path=printable(path)))
     return 0
 
 
-def setup(
-    team_file: Path | None = None,
+def settings_command(
+    person: bool,
     prompter: Prompter | None = None,
     picker: Callable[[str], Path | None] = system_picker,
     choose: Callable[[str], str] = secrets.choice,
 ) -> int:
-    """The whole of `diffdata setup`, after the terminal check. Returns the exit code."""
+    """`diffdata settings` (#163): show the settings, then, in a terminal a person types in
+    (`person`), ask "Change something? [y/N]": y asks setup's questions with the current
+    values as the defaults (change()); Enter, n or no changes nothing. Anywhere else, such as
+    in Claude's tools, it only shows them, and says where to change them."""
     prompter = prompter or Prompter()
+    code = show_settings(prompter.say)
+    if code != 0:
+        return code
+    if not person:
+        prompter.say(SETTINGS_ELSEWHERE)
+        return 0
+    prompter.say(SETTINGS_CHANGE)
+    while True:
+        answer = prompter.ask(CHANGE_QUESTION).strip().lower()
+        if answer in ("", "n", "no"):
+            return 0
+        if answer in ("y", "yes"):
+            return change(prompter, picker, choose)
+        prompter.say("Please type y or n, or press Enter for n.")
+
+
+def settings_place() -> tuple[Path, Path]:
+    """config.toml's place and its folder, once both are safe to write in."""
     # Through the module, so the tests' guard against the real config covers setup too.
     settings = config_module.user_config_file()
     folder = settings.parent
@@ -1481,79 +1574,109 @@ def setup(
                 f"{folder} is inside a git repository or a synced folder, where config.toml "
                 f"and the store key could be shared by mistake. {NOTHING_WRITTEN}"
             )
+    return settings, folder
+
+
+def setup(
+    team_file: Path | None = None,
+    prompter: Prompter | None = None,
+    picker: Callable[[str], Path | None] = system_picker,
+    choose: Callable[[str], str] = secrets.choice,
+) -> int:
+    """The whole of `diffdata setup`, after the terminal check. Returns the exit code."""
+    prompter = prompter or Prompter()
+    settings, folder = settings_place()
     team = read_team_file(team_file) if team_file is not None else None
-    raw: dict = {}
-    # Decided once, before any question: a config that goes away while setup waits never
-    # turns a re-run into a first run (which would drop its other settings).
-    first = not settings.exists()
-    if not first:
-        raw = read_raw(settings)
-        prompter.say(f"You have a config.toml already, at {settings}.")
-        if not prompter.yes("Change it?"):
-            check_existing(prompter, settings)
-            if team is not None:
-                prompter.say(
-                    "So the team file's team values weren't used. To use them, run setup again "
-                    "and answer y to Change it."
-                )
-                values = team.values
-                prompter.say(
-                    f"The team file is for bucket {values['bucket']}, folder {values['folder']}, "
-                    f"project {values['project']}."
-                )
-                store = raw.get("store", {})
-                if all(str(store.get(key, "")) == values[key] for key in TEAM_KEYS):
-                    prompter.say("These match your config.toml.")
-                else:
-                    prompter.say(
-                        "These don't match the team values in your config.toml, so push will "
-                        "fail with this team file's key. To fix it, run setup again with this "
-                        "team file and answer y to Change it."
-                    )
-                parts = "store key" + (" and Google client file" if team.google_client else "")
-                if prompter.yes(f"Put the team file's {parts} in place anyway?"):
-                    try:
-                        # Kept: its values weren't used, and setup may need it again.
-                        install_team_file(prompter, folder, team, delete=False)
-                    except OSError as e:
-                        raise SetupError(
-                            f"Couldn't put the team file's parts in place: {e}"
-                        ) from None
-            key_step(prompter, folder)
-            return 0
-    if first:
-        new, team = quick_step(prompter, team, picker, choose)
-    else:
-        new, team = config_step(prompter, team, raw, picker, choose)
-    old_sources = raw.get("sources") if isinstance(raw.get("sources"), dict) else {}
-    before = None if first else notice_table(old_sources)
-    while True:
-        show_summary(prompter, new, team, settings, first, before)
-        if not first:
-            if prompter.yes(f"Write this to {settings}?"):
-                break
-            prompter.say(NOTHING_WRITTEN)
-            return 0
-        prompter.say(PSEUDONYM)
-        answer = prompter.letter(
-            "Write this? Type y to write it, n to stop, or c to change something", "ync"
+    if settings.exists():
+        return already_set_up(prompter, settings, folder, team)
+    found = quick_step(prompter, team, picker, choose)
+    if found is None:
+        prompter.say(NO_CHANNEL)
+        return 0
+    new, team = found
+    show_summary(prompter, new, team, settings, first=True)
+    prompter.say(PSEUDONYM)
+    if settings.exists() or settings.is_symlink():
+        # One appeared while setup waited: never written over without a typed yes (2).
+        raise SetupError(
+            f"A config.toml appeared at {settings} while setup waited. {NOTHING_WRITTEN} To "
+            f"see or change it: {SETTINGS_COMMAND}"
         )
-        if answer == "y":
-            break
-        if answer == "n":
-            prompter.say(NOTHING_WRITTEN)
-            return 0
-        # c: each question in turn, with the shown values as the defaults; then the screen again.
-        new, team = config_step(prompter, team, new, picker, choose, written=False)
-        # A first run has no earlier notices: one for a channel taken off the list after c
-        # would be written without being on the screen (must-refuse 24).
-        table = new["sources"].get(NOTICES_KEY, {})
-        listed = new["sources"]["slack_channels"]
-        kept = {k: v for k, v in table.items() if (channel_id(k) or channel_name(k)) in listed}
-        if kept:
-            new["sources"][NOTICES_KEY] = kept
+    return finish(prompter, settings, folder, new, team, first=True)
+
+
+def already_set_up(prompter: Prompter, settings: Path, folder: Path, team: TeamFile | None) -> int:
+    """A re-run of setup with settings in place (#163): it says so, points to `diffdata
+    settings`, and changes nothing. With a team file (the installer passes one), it says
+    whether its team values match, and asks before putting its key in place (must-refuse 30)."""
+    raw = read_raw(settings)
+    prompter.say(ALREADY.format(path=settings))
+    check_existing(prompter, settings)
+    if team is not None:
+        prompter.say("So the team file's team values weren't used.")
+        values = team.values
+        prompter.say(
+            f"The team file is for bucket {values['bucket']}, folder {values['folder']}, "
+            f"project {values['project']}."
+        )
+        store = raw.get("store", {})
+        if isinstance(store, dict) and all(
+            str(store.get(key, "")) == values[key] for key in TEAM_KEYS
+        ):
+            prompter.say("These match your config.toml.")
         else:
-            new["sources"].pop(NOTICES_KEY, None)
+            prompter.say(
+                "These don't match the team values in your config.toml, so push will fail "
+                f"with this team file's key. To use them, run {SETTINGS_COMMAND}, answer y to "
+                "Change something and n to Use these, then give this team file."
+            )
+        parts = "store key" + (" and Google client file" if team.google_client else "")
+        if prompter.yes(f"Put the team file's {parts} in place anyway?"):
+            try:
+                # Kept: its values weren't used, and setup may need it again.
+                install_team_file(prompter, folder, team, delete=False)
+            except OSError as e:
+                raise SetupError(f"Couldn't put the team file's parts in place: {e}") from None
+    key_step(prompter, folder)
+    return 0
+
+
+def change(
+    prompter: Prompter | None = None,
+    picker: Callable[[str], Path | None] = system_picker,
+    choose: Callable[[str], str] = secrets.choice,
+) -> int:
+    """`diffdata settings`, after y to Change something (#163): each of setup's questions in
+    turn, with the current values as the defaults, then every change on one screen, and
+    nothing written without a typed yes (must-refuse 2). Run only after settings_command()'s
+    terminal check."""
+    prompter = prompter or Prompter()
+    settings, folder = settings_place()
+    if not settings.exists():
+        raise SetupError(
+            f"There's no config.toml yet. Run `uv run diffdata setup <team file>` to make one. "
+            f"{NOTHING_WRITTEN}"
+        )
+    raw = read_raw(settings)
+    new, team = config_step(prompter, None, raw, picker, choose)
+    old_sources = raw.get("sources") if isinstance(raw.get("sources"), dict) else {}
+    show_summary(prompter, new, team, settings, False, notice_table(old_sources))
+    if not prompter.yes(f"Write this to {settings}?"):
+        prompter.say(NOTHING_WRITTEN)
+        return 0
+    return finish(prompter, settings, folder, new, team, first=False)
+
+
+def finish(
+    prompter: Prompter,
+    settings: Path,
+    folder: Path,
+    new: dict,
+    team: TeamFile | None,
+    first: bool,
+) -> int:
+    """Write config.toml, make the data folder, put the team file's parts in place, and say
+    what comes next."""
     try:
         if not write_config(settings, new, prompter):
             return 1
@@ -1567,18 +1690,24 @@ def setup(
             install_team_file(prompter, folder, team)
         key_step(prompter, folder)
     except OSError as e:
+        again = (
+            f"To finish, run {SETTINGS_COMMAND}, answer y to Change something and write again; "
+            "if the store key isn't in place, run uv run diffdata setup <team file> and answer y "
+            "to put it in place."
+        )
         raise SetupError(
-            f"{settings} was written, but then something failed: {e}. Run setup again to finish."
+            f"{settings} was written, but then something failed: {e}. {again}"
         ) from None
     missing = missing_notices(new)
     if missing:
         prompter.say(
             f"No notice link yet for: {', '.join(shown_channel(e) for e in missing)}. "
             "/slack-export stops until each listed channel has one. When the notice is "
-            "posted, run `uv run diffdata setup` again, answer y to Change it, and paste "
-            "the link."
+            f"posted, run {SETTINGS_COMMAND}, answer y to Change something, and paste the link."
         )
-    else:
+    if first:
+        prompter.say(DONE)
+    if not missing:
         prompter.say(NEXT_STEP)
         for line in next_lines():
             prompter.say(line)

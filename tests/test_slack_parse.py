@@ -637,11 +637,19 @@ def test_must_refuse_1_a_thread_line_above_reactions_or_files_in_any_shape_is_co
     assert unread_thread_lines(page) == 1
 
 
+def test_a_quoted_one_line_forward_under_a_thread_line_is_read():
+    # #163 (dry run 4): the connector quotes a quoted post's forwards too. A whole one-line
+    # forward in the FORWARDED shape, quoted, is read, so the Thread line above it is too.
+    forward = f"> {FORWARD_OPENING_LINE}{FWD_TAIL}"
+    page = channel_page(f"Hi\n{THREAD_LINE}\n{forward}")
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert (post.replies, post.text) == (3, f"Hi\n{forward}")
+    assert unread_thread_lines(page) == 0
+
+
 @pytest.mark.parametrize(
     "forward",
     [
-        f"> {FORWARD_OPENING_LINE} \u2014 use slack_read_thread or slack_read_channel to read it "
-        "in context",  # one quoted line
         # A forward with its opening and ending on one line, in another shape: the parser
         # reads an opening only with an ending line below it (#161).
         f"> {BAD_OPENING} \u2014 use slack_read_thread or slack_read_channel to read it in context",
@@ -942,3 +950,183 @@ def test_must_refuse_1_every_real_thread_line_is_read_or_refused():
         page = channel_page("\n".join(lines))
         [post], _ = parse_result(CHANNEL_TOOL, {}, page)
         assert post.replies == 42 or unread_thread_lines(page) > 0, "\n".join(lines)
+
+
+# #163, leftover (a) from #162's last review: a forward's own text holding a detail line and a
+# second opening. The parser takes the second opening for the real one and reads the detail
+# line above it; the guard refuses the page, since the line above that detail line starts
+# like a forward.
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Reactions: eyes (1)",
+        "Files: plans.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "Thread: 7 replies (latest: x)",
+        "> Thread: 7 replies (latest: x)",
+    ],
+)
+@pytest.mark.parametrize("link", ["", f" ({ARCHIVES}/C0FAKE001/p1700000000000100)"])
+@pytest.mark.parametrize("gap", ["", "\n"])
+def test_must_refuse_163_a_detail_line_inside_a_forward_is_refused(detail, link, gap):
+    body = "\n".join(
+        [
+            "hello",
+            f"Forwarded message from B{link}: s{gap}",
+            detail,
+            f"Forwarded message from Z{link}: q",
+            f"last{FWD_TAIL}",
+        ]
+    )
+    page = channel_page(body)
+    assert unread_thread_lines(page) == 1
+    [shape] = refused_shapes(page)
+    assert shape[1].startswith("OPENING-")  # the line above the detail line read
+
+
+def test_a_forward_under_real_detail_lines_still_saves():
+    body = f"hello\nReactions: eyes (1)\nForwarded message from Z: q\nlast{FWD_TAIL}"
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.reactions == [{"name": "eyes", "count": 1}]
+    assert unread_thread_lines(page) == 0
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Reactions: eyes (1)",
+        "Files: plans.pdf (ID: F0FAKE01, pdf, 3 KB)",
+        "Thread: 7 replies (latest: x)",
+        "> Thread: 7 replies (latest: x)",
+    ],
+)
+def test_must_refuse_163_a_detail_line_further_down_a_forwards_text_is_refused(detail):
+    # The review's reproducer: one more line of the forward's text above the detail line.
+    body = "\n".join(
+        [
+            "hello",
+            "Forwarded message from B: s",
+            "more text",
+            detail,
+            "Forwarded message from Z: q",
+            f"last{FWD_TAIL}",
+        ]
+    )
+    assert unread_thread_lines(channel_page(body)) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The post's own last line starts like a forward, above its real detail lines.
+        "Forwarded message from my mentor: see below\nReactions: eyes (1)",
+        # Any line of its own text does, when real forwards follow the detail lines.
+        f"Forwarded message from my mentor: see below\nmore\nReactions: eyes (1)\n"
+        f"Forwarded message from Z: q\nlast{FWD_TAIL}",
+    ],
+)
+def test_known_cost_163_own_text_starting_like_a_forward_above_real_details_is_refused(body):
+    # Known cost of the #163 rule: rare, and a refusal stops the export at that page rather
+    # than saving detail lines that may be a forward's own text.
+    assert unread_thread_lines(channel_page(body)) == 1
+
+
+# #163: the dry run 4 stop. The guard's masked shape showed a post quoted line by line: text,
+# its Thread line, a whole one-line forward, then a forward over several lines with quoted
+# blank lines in it. The parser stopped at the quoted one-line forward and left the Thread
+# line in the text, so the guard refused the page.
+def dry_run_4_post(quote: str) -> list[str]:
+    blank = quote.strip()
+    return [
+        f"{quote}some words here",
+        f"{quote}Thread: 9 replies (latest: 2026-10-01 09:20:00 CDT)",
+        f"{quote}Forwarded message from Alex Example ({ARCHIVES}/C0FAKE001/p1700000000000100): "
+        f":wave: *note to self:* one two{FWD_TAIL}",
+        f"{quote}Forwarded message from Bea Example ({ARCHIVES}/C0FAKE002/p1700000000000200): "
+        ":a::b::c:",
+        f"{quote}more words here",
+        blank,
+        f"{quote}#1 (0fake0): words. more",
+        blank,
+        f"{quote}line one",
+        f"{quote}line two",
+        f"{quote}last line{FWD_TAIL}",
+    ]
+
+
+@pytest.mark.parametrize("quote", ["> ", ""])
+def test_the_dry_run_4_shape_is_read_with_its_reply_count(quote):
+    lines = dry_run_4_post(quote)
+    page = channel_page("\n".join(lines))
+    [post], skipped = parse_result(CHANNEL_TOOL, {}, page)
+    assert (post.replies, skipped) == (9, 0)
+    assert post.text == "\n".join(line for i, line in enumerate(lines) if i != 1)
+    assert unread_thread_lines(page) == 0
+    assert refused_shapes(page) == []
+
+
+@pytest.mark.parametrize("quote", ["> ", ""])
+def test_must_refuse_2_a_quoted_line_only_starting_like_a_forward_keeps_the_thread_line(quote):
+    # Starting like a forward, with no ending: never a forward, quoted or not (#161).
+    body = f"Hi\n{quote}Thread: 7 replies (latest: x)\n{quote}Forwarded message from me: hi"
+    page = channel_page(body)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert (post.replies, post.text) == (0, body)
+    assert unread_thread_lines(page) == 1
+
+
+# #163, /review-pr: a whole one-line forward, or a line starting like a Files line, as the last
+# line of a forward over several lines is read or refused, never missed.
+MIN_LINK = f"{ARCHIVES}/C0FAKE001/p1700000000000100"
+MIN_START = f"hello\nThread: 3 replies (latest: z)\nForwarded message from B ({MIN_LINK}): s\n"
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        f"text\nForwarded message from Z ({MIN_LINK}): q{FWD_TAIL}",
+        f"text\n\nForwarded message from Z ({MIN_LINK}): q{FWD_TAIL}",
+        f"Forwarded message from Z: q\nFiles: see attached{FWD_TAIL}",
+        f"Forwarded message from Z: q\nsee attached{FWD_TAIL}",
+        f"Forwarded message from Z: q\nsee you\nFiles: see attached{FWD_TAIL}",
+        f"Forwarded message from Z: q\nsee you\nbye{FWD_TAIL}",
+        f"text\nend{FWD_TAIL}",
+    ],
+)
+def test_a_thread_line_above_a_forwards_last_line_in_any_shape_is_read_or_refused(rest):
+    page = channel_page(MIN_START + rest)
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.replies == 3 or unread_thread_lines(page) == 1
+
+
+# #163 re-review: in a quoted post, a line of quote marks only is a blank line. It can't hide
+# a real Thread line from the parser and the guard.
+QUOTED_FORWARD = f"Forwarded message from A ({ARCHIVES}/C0FAKE001/p1700000000000100): one{FWD_TAIL}"
+QUOTED_FORWARD_TWO = (
+    f"Forwarded message from B ({ARCHIVES}/C0FAKE002/p1700000000000200): two{FWD_TAIL}"
+)
+
+
+@pytest.mark.parametrize("blank", [">", "> ", "&gt;", "&gt; ", "> >", "  >"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        ["hello", "Thread: 9 replies (latest: x)", "BLANK", QUOTED_FORWARD],
+        ["hello", "Thread: 9 replies (latest: x)", QUOTED_FORWARD, "BLANK", QUOTED_FORWARD_TWO],
+        ["hello", "Thread: 9 replies (latest: x)", QUOTED_FORWARD, "BLANK"],
+        ["hello", "Thread: 9 replies (latest: x)", "BLANK", "Reactions: eyes (1)", QUOTED_FORWARD],
+    ],
+)
+def test_must_refuse_1_a_quote_marks_only_line_never_hides_the_thread_line(blank, layout):
+    lines = [blank if line == "BLANK" else f"> {line}" for line in layout]
+    page = channel_page("\n".join(lines))
+    [post], _ = parse_result(CHANNEL_TOOL, {}, page)
+    assert post.replies == 9 or unread_thread_lines(page) == 1, "\n".join(lines)
+    assert post.replies == 9  # read, in fact: a quoted blank line is a blank line
+    assert unread_thread_lines(page) == 0
+
+
+def test_a_quote_marks_only_line_in_a_posts_own_text_stays_in_it():
+    body = "> hello\n>\n> more\n> Thread: 2 replies (latest: x)"
+    [post], _ = parse_result(CHANNEL_TOOL, {}, channel_page(body))
+    assert (post.text, post.replies) == ("> hello\n>\n> more", 2)
