@@ -10,16 +10,17 @@ from pathlib import Path
 import pytest
 
 from diffdata import __version__
-from diffdata.collect import slack_canvas
+from diffdata.collect import google_fetch, slack_canvas
 from diffdata.collect.google_doc import save_fetch
 from diffdata.common.config import Config
-from diffdata.discover.references import in_text, render
+from diffdata.discover.references import NOT_FETCHED, in_text, render
 from diffdata.discover.slack_export import build
 
 CHANNEL = "C00000001"
 PARENT = "1791295200.000100"
 REPLY = "1791297000.000110"
 CANVAS = "F00000010"
+NOT_OFFERED = ("slack-attachment", "link", "google-sheet", "google-slides")
 T0 = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
 FIXTURES = Path(__file__).parent / "fixtures" / "slack"
 DOC = "google:FAKE-DOC-0010"
@@ -27,6 +28,9 @@ SHEET = "google:FAKE-SHEET-0010"
 SLIDES = "google:FAKE-SLIDES-0010"
 PAPER = "url:https://example.org/paper?id=7"
 TOPIC = "url:https://example.org/wiki/Topic_(field)"
+DRIVE = "google:FAKE-FILE-0010"
+DRIVE_LINK = "<https://drive.google.com/file/d/FAKE-FILE-0010/view?usp=sharing>"
+OTHER_DRIVE_LINK = "<https://drive.google.com/file/d/FAKE-FILE-0012/view>"
 SHEET_LINK = "<https://docs.google.com/spreadsheets/d/FAKE-SHEET-0010/edit#gid=0|Budget sheet>"
 PAPER_LINE = "Reading: https://example.org/paper?id=7\\n\\n"  # as the canvas fixture's JSON has it
 EVERY_SOURCE = {
@@ -39,7 +43,7 @@ EVERY_SOURCE = {
     DOC: "google-doc",
     SHEET: "google-sheet",
     SLIDES: "google-slides",
-    "google:FAKE-FILE-0010": "google-file",
+    DRIVE: "google-file",
     PAPER: "link",
     "url:https://code.example.com/example/repo": "link",
     "url:https://drive.google.com/drive/folders/FAKE-FOLDER-0010": "link",
@@ -276,18 +280,20 @@ def test_a_canvas_title_comes_from_its_read_not_the_link_text(config, export):
 
 
 def test_a_link_edited_out_of_a_message_is_kept_and_marked(config, export, tmp_path):
-    export()
+    both = f"{DRIVE_LINK} {OTHER_DRIVE_LINK}"
+    export(T0, edited(tmp_path, "references_channel.txt", DRIVE_LINK, both))
     export(
-        T0 + timedelta(days=1), edited(tmp_path, "references_channel.txt", SHEET_LINK, "the sheet")
+        T0 + timedelta(days=1),
+        edited(tmp_path, "references_channel.txt", DRIVE_LINK, OTHER_DRIVE_LINK),
     )
-    [place] = log(config)[SHEET]["places"]
+    [place] = log(config)[DRIVE]["places"]
     assert place["latest"] is False
-    assert states(config)[SHEET] == "taken-back"  # every link to it was edited out
-    assert states(config)[SLIDES] == "new"  # still in the same message
+    assert states(config)[DRIVE] == "taken-back"  # every link to it was edited out
+    assert states(config)["google:FAKE-FILE-0012"] == "new"  # still in the same message
 
 
 def test_no_link_then_link_then_no_link_is_marked_as_edited_out(config, export, tmp_path):
-    without = edited(tmp_path, "references_channel.txt", SHEET_LINK, "the sheet")
+    without = edited(tmp_path, "references_channel.txt", DRIVE_LINK, "the recording")
     export(T0, without)
     export(T0 + timedelta(days=1))
     export(T0 + timedelta(days=2), without)
@@ -295,10 +301,10 @@ def test_no_link_then_link_then_no_link_is_marked_as_edited_out(config, export, 
     # still has the link. The latest saved read doesn't.
     store = config.data_dir / "slack" / "store" / CHANNEL / "messages.jsonl"
     versions = [r for r in map(json.loads, store.read_text(encoding="utf-8").splitlines())]
-    assert "FAKE-SHEET-0010" in [r for r in versions if r["ts"] == "1791298800.000300"][-1]["text"]
-    [place] = log(config)[SHEET]["places"]
+    assert "FAKE-FILE-0010" in [r for r in versions if r["ts"] == "1791302400.000400"][-1]["text"]
+    [place] = log(config)[DRIVE]["places"]
     assert place["latest"] is False
-    assert states(config)[SHEET] == "taken-back"
+    assert states(config)[DRIVE] == "taken-back"
 
 
 def test_a_link_edited_out_of_a_canvas_is_kept_and_marked(config, export, tmp_path):
@@ -312,16 +318,16 @@ def test_a_link_edited_out_of_a_canvas_is_kept_and_marked(config, export, tmp_pa
 
 
 def test_a_mark_stays_when_the_inbox_no_longer_has_the_message(config, export, tmp_path):
-    without = edited(tmp_path, "references_channel.txt", SHEET_LINK, "the sheet")
+    without = edited(tmp_path, "references_channel.txt", DRIVE_LINK, "the recording")
     export(T0, without)
     export(T0 + timedelta(days=1))
     export(T0 + timedelta(days=2), without)
     # The store's newest version of the message still has the link, so it mustn't decide.
     shutil.rmtree(config.data_dir / "slack" / "inbox" / CHANNEL)
     build(config)
-    [place] = log(config)[SHEET]["places"]
+    [place] = log(config)[DRIVE]["places"]
     assert place["latest"] is False
-    assert states(config)[SHEET] == "taken-back"
+    assert states(config)[DRIVE] == "taken-back"
 
 
 def test_a_new_read_without_the_link_updates_a_kept_place(config, export, tmp_path):
@@ -332,11 +338,11 @@ def test_a_new_read_without_the_link_updates_a_kept_place(config, export, tmp_pa
     shutil.rmtree(config.data_dir / "documents")
     export(
         T0 + timedelta(days=1),
-        edited(tmp_path, "references_channel.txt", SHEET_LINK, "the sheet"),
+        edited(tmp_path, "references_channel.txt", DRIVE_LINK, "the recording"),
         edited(tmp_path, "references_canvas.json", PAPER_LINE, ""),
     )
-    [place] = log(config)[SHEET]["places"]
-    assert place["latest"] is False and states(config)[SHEET] == "taken-back"
+    [place] = log(config)[DRIVE]["places"]
+    assert place["latest"] is False and states(config)[DRIVE] == "taken-back"
     message, canvas = log(config)[PAPER]["places"]
     assert message["latest"] is True and canvas["latest"] is False
 
@@ -359,8 +365,7 @@ def test_a_title_with_a_unicode_line_separator_doesnt_break_the_log(config, expo
 def test_the_states_after_one_export(config, export):
     export()
     assert states(config) == {
-        key: "not-collected" if kind in ("slack-attachment", "link") else "new"
-        for key, kind in EVERY_SOURCE.items()
+        key: "not-collected" if kind in NOT_OFFERED else "new" for key, kind in EVERY_SOURCE.items()
     } | {"slack-file:F00000010": "collected"}
     assert log(config)[PAPER]["reason"] == "ordinary links are logged only"
 
@@ -576,7 +581,7 @@ def test_the_report_gives_counts_only(export):
         "4 Google file(s), 3 attachment(s), 4 other link(s)."
     ) in report
     assert (
-        "6 canvas(es) or Google file(s) are waiting for review. To approve or skip them, the "
+        "4 canvas(es) or Google file(s) are waiting for review. To approve or skip them, the "
         "user runs this in their own terminal: uv run diffdata consent review"
     ) in report
     for private in ("FAKE-", "F0000", "U0000", "Draft", "Example Plan", "Sam", "Slackbot", "http"):
@@ -618,6 +623,85 @@ def test_a_title_or_name_cant_start_a_new_line_in_the_view():
     lines = render([entry], {CHANNEL: "example-channel"}, {}).splitlines()
     assert "### Notes ### b) Fake entry" in lines
     assert not any(line.startswith(("### b)", "- 2026-10-01")) for line in lines)
+
+
+# Sheets and Slides (#167, must-refuse 8). tests/test_consent.py checks they're never offered.
+
+ONLY_DOCS = "only Google Docs are fetched"
+
+
+def test_the_log_and_the_fetcher_leave_out_the_same_types():
+    assert NOT_FETCHED == google_fetch.NOT_GOOGLE_DOCS
+
+
+@pytest.mark.parametrize(
+    "decision, recorded",
+    [
+        (None, ""),
+        ("approved", " Recorded as approved."),
+        ("skipped", " Recorded as declined."),
+        ("withdrawn", " Recorded as withdrawn."),
+    ],
+)
+def test_a_sheet_is_marked_not_collected_whatever_was_answered(
+    config, export, tmp_path, decision, recorded
+):
+    export()
+    if decision:
+        row = {"key": SHEET, "decision": decision, "at": "2026-10-09T08:00:00Z", "answer": "all"}
+        (tmp_path / "approvals.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    build(replace(config, path=tmp_path / "config.toml"))
+    view = view_file(config).read_text(encoding="utf-8")
+    assert f"### Budget sheet\n\nNot collected: {ONLY_DOCS}.{recorded}\n" in view
+    assert "- Google Sheets: 1 (1 not collected)\n" in view
+    assert log(config)[SHEET]["reason"] == ONLY_DOCS
+
+
+@pytest.mark.parametrize(
+    "saved, state",
+    [
+        ("new", "not-collected"),
+        ("history-only", "not-collected"),
+        ("taken-back", "not-collected"),
+        ("collected", "withdrawn"),
+        ("approved", "withdrawn"),
+        ("unreachable", "withdrawn"),
+        ("withdrawn", "withdrawn"),
+    ],
+)
+def test_a_log_saved_before_this_rule_still_loads_and_keeps_its_places(
+    config, export, saved, state
+):
+    # Not listed now, so one that was opted in through config.toml is withdrawn, as before.
+    export()
+    before = log(config)
+    rewrite_log(config, SHEET, lambda entry: entry.update(state=saved, reason=None))
+    assert "Couldn't read the reference log" not in build(config)
+    after = log(config)
+    assert after.keys() == before.keys()
+    assert all(list(after[key]) == list(before[key]) for key in before)  # no new field
+    assert after[SHEET]["places"] == before[SHEET]["places"]
+    assert (after[SHEET]["state"], after[SHEET]["reason"]) == (state, ONLY_DOCS)
+
+
+def test_a_listed_sheet_google_refused_before_is_marked_not_collected(config, export):
+    export()
+    save_doc_fetch(config, SHEET, "20261009T090000Z", NO_ACCESS)
+    build(replace(config, google_docs=(SHEET.removeprefix("google:"),)))
+    entry = log(config)[SHEET]
+    assert (entry["state"], entry["reason"]) == ("approved", ONLY_DOCS)
+    assert entry["unreachable"] == "no access"  # kept, in case its type changes
+
+
+def test_a_doc_that_was_fetched_stays_collected_when_its_link_says_sheet(config, export):
+    # Its saved fetch shows it's a Doc, and the scrub uses its copy.
+    export()
+    save_doc_fetch(config, SHEET, "20261009T090000Z", READ)
+    build(replace(config, google_docs=(SHEET.removeprefix("google:"),)))
+    assert (log(config)[SHEET]["state"], log(config)[SHEET]["reason"]) == ("collected", None)
+    assert "Google Sheets: 1 (1 collected)" in view_file(config).read_text(encoding="utf-8")
+    build(config)  # no longer listed
+    assert (log(config)[SHEET]["state"], log(config)[SHEET]["reason"]) == ("withdrawn", None)
 
 
 # Decision 2 on #130: a place in a channel listed by ID is still opted in.

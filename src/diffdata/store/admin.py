@@ -65,6 +65,9 @@ opted-out list to <team>/_config/opted-out.json, which the producer's export fet
   9  it never writes a list that hasn't been looked at: it shows the team, the count and the
      IDs to add, and asks for a yes. A list already there is only added to, never shortened,
      and the write is refused if the list changed after it was read
+And #167's 9: nothing typed before its first prompt appears is used as an answer. It's
+dropped just before that prompt, after the gcloud calls before it, and not before the next
+ones, so a list of IDs can still be pasted.
 """
 
 import json
@@ -83,6 +86,7 @@ from pathlib import Path
 from diffdata.common import setup as producer_setup
 from diffdata.common.config import USER_ID
 from diffdata.common.paths import find_git_root, synced_by
+from diffdata.common.typed_ahead import drop_typed_ahead
 from diffdata.discover import team_optouts
 from diffdata.store import push
 
@@ -791,6 +795,8 @@ def read_ids(ask: Callable[[str], str], say: Callable[[str], None], known: list[
         "only don't go on this list: record them in the private log."
     )
     found: list[str] = []
+    # Only now, and only once (#167): after this, each line of a paste is an answer.
+    drop_typed_ahead()
     while True:
         line = ask("> ").strip()
         if not found and line.lower() == "none":

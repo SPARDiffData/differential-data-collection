@@ -42,7 +42,13 @@ google-docs`. Its state:
   history-only   referenced only from channels or canvases no longer opted in
   taken-back     every link to it from an opted-in place was edited out
   new            any other canvas or Google file: waiting for review
-  not-collected  attachments (never downloaded) and ordinary links (logged only)
+  not-collected  attachments (never downloaded), ordinary links (logged only), and Google
+                 Sheets and Slides files never answered about (only Google Docs are fetched)
+A file known to be a Google Sheet or Slides file is never new (#167). One listed, approved,
+withdrawn or skipped keeps that state, so if its type changes, an earlier answer still holds.
+Its reason says why it isn't collected, and references.md shows it as not collected. One
+whose newest saved fetch holds it really is a Doc, so its state is like any Doc's. A Drive
+link's type isn't known, so it can be new. The newest known type decides, at each build.
 Only new sources are offered for review (consent/review.py).
 
 Under the data folder:
@@ -76,6 +82,10 @@ GOOGLE_TYPES = {
     "spreadsheets": "google-sheet",
     "presentation": "google-slides",
 }
+# Known Google types that are never fetched (#167). The same as google_fetch.py's
+# NOT_GOOGLE_DOCS, which this module can't import: google_fetch.py reads this log.
+NOT_FETCHED = {"google-sheet", "google-slides"}
+ONLY_DOCS = "only Google Docs are fetched"
 # Each type's heading in references.md, in the order it lists them.
 GROUPS = {
     CANVAS: "Slack canvases",
@@ -374,19 +384,26 @@ def state(
 ) -> tuple[str, str | None]:
     """A source's state, and the reason for one that isn't collected. `chosen`: the keys
     listed in config.toml or approved. `decision`: its latest one at review, if any.
-    `opted_in` says whether a place is still opted in."""
+    `opted_in` says whether a place is still opted in. A Sheet or Slides file is never NEW
+    (#167): it keeps an earlier answer's state, with the reason beside it."""
     if entry["type"] == ATTACHMENT:
         return NOT_COLLECTED, "attachments are never downloaded"
     if entry["type"] == LINK:
         return NOT_COLLECTED, "ordinary links are logged only"
+    not_a_doc = entry["type"] in NOT_FETCHED and entry["key"] not in read
+    reason = ONLY_DOCS if not_a_doc else None
     if entry["key"] in chosen:
         if entry["key"] in read:
             return COLLECTED, None
-        return (UNREACHABLE, entry["unreachable"]) if entry["unreachable"] else (APPROVED, None)
+        if entry["unreachable"] and not not_a_doc:
+            return UNREACHABLE, entry["unreachable"]
+        return APPROVED, reason
     if entry["key"] in read or entry["state"] in OPTED_IN or decision == approvals.WITHDRAWN:
-        return WITHDRAWN, None
+        return WITHDRAWN, reason
     if decision == approvals.SKIPPED:
-        return DECLINED, None
+        return DECLINED, reason
+    if not_a_doc:
+        return NOT_COLLECTED, reason
     places = [place for place in entry["places"].values() if opted_in(place)]
     if not places:
         return HISTORY_ONLY, None
@@ -584,6 +601,18 @@ def one_line(text: str) -> str:
     return " ".join(str(text).split())
 
 
+def shown_state(entry: dict) -> str:
+    """The state references.md shows: a Sheet or Slides file that was listed or answered
+    about keeps that state in the log, but isn't collected (#167)."""
+    return NOT_COLLECTED if entry["reason"] == ONLY_DOCS else entry["state"]
+
+
+def state_text(entry: dict) -> str:
+    shown = shown_state(entry)
+    text = STATE_TEXT[shown].format(reason=entry["reason"])
+    return text if shown == entry["state"] else f"{text} Recorded as {entry['state']}."
+
+
 def render(entries: list[dict], channels: dict[str, str], canvas_titles: dict[str, str]) -> str:
     """references.md: a summary, then each type's sources, oldest first."""
     groups = {kind: [entry for entry in entries if entry["type"] == kind] for kind in GROUPS}
@@ -605,7 +634,7 @@ def render(entries: list[dict], channels: dict[str, str], canvas_titles: dict[st
     ]
     for kind, group in groups.items():
         if group:
-            states = Counter(entry["state"] for entry in group)
+            states = Counter(shown_state(entry) for entry in group)
             listed = ", ".join(
                 f"{states[name]} {name.replace('-', ' ')}" for name in STATE_TEXT if states[name]
             )
@@ -619,7 +648,7 @@ def render(entries: list[dict], channels: dict[str, str], canvas_titles: dict[st
                 "",
                 f"### {one_line(entry['title'] or entry['link'] or entry['key'])}",
                 "",
-                STATE_TEXT[entry["state"]].format(reason=entry["reason"]),
+                state_text(entry),
                 "",
                 f"- Key: `{entry['key']}`",
             ]

@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 from diffdata.cli import main
+from diffdata.collect import google_fetch
+from diffdata.common import export as producer_export
 from diffdata.common.config import Config
 from diffdata.consent import approvals, review
 from diffdata.discover.slack_export import build, canvases_due
@@ -32,9 +34,11 @@ DRIVE = "google:FAKE-FILE-0010"
 TEAM_NOTES = "slack-file:F00000013"
 TAB = "slack-file:F00000014"
 SHEET_LINK = "<https://docs.google.com/spreadsheets/d/FAKE-SHEET-0010/edit#gid=0|Budget sheet>"
-# The list, oldest first: a) the doc, b) the sheet, c) the slides, d) the Drive file,
-# e) the canvas shared as an attachment, f) the canvas a tab notice names.
-LISTED = [DOC, SHEET, SLIDES, DRIVE, TEAM_NOTES, TAB]
+DRIVE_LINK = "<https://drive.google.com/file/d/FAKE-FILE-0010/view?usp=sharing>"
+# The list, oldest first: a) the doc, b) the Drive file, whose type isn't known, c) the
+# canvas shared as an attachment, d) the canvas a tab notice names. Never the sheet or the
+# slides (#167).
+LISTED = [DOC, DRIVE, TEAM_NOTES, TAB]
 # Nothing identifying may reach Claude's chat: the build's output and every error message.
 PRIVATE = ("FAKE-", "F0000", "U0000", "Draft", "Budget", "Team notes", "Sam", "http")
 
@@ -162,13 +166,13 @@ def test_the_screen_says_what_approving_means_then_lists_one_line_per_item(
         text = getattr(review, name).format(count=26)
         assert max(len(line) for line in text.split("\n")) < 80  # fits an 80-column window
     lines = items(screen)
-    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)", "e)", "f)"]
+    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)"]
     assert lines[0] == (
         "a) Google Doc · https://docs.google.com/document/d/FAKE-DOC-0010/edit#heading=h.fake01"
         ' · "Draft plan" · first referenced 2026-10-06 in #example-channel'
     )
-    assert lines[5] == (
-        "f) Slack canvas · ID F00000014, with no link in the saved data"
+    assert lines[3] == (
+        "d) Slack canvas · ID F00000014, with no link in the saved data"
         " · first referenced 2026-10-07 in #example-channel"
     )
 
@@ -198,6 +202,208 @@ def test_letters_go_past_z():
     assert review.letters(28)[-3:] == ["z", "aa", "ab"]
 
 
+# Sheets and Slides are never offered (#167, must-refuse 8)
+
+ONLY_DOCS = "only Google Docs are fetched"
+
+
+def fetched_or_left_out(config) -> tuple[set[str], set[str]]:
+    """The Google files to_fetch() keeps, and those it counts as "not a Google Doc"."""
+    wanted = google_fetch.to_fetch(config)
+    return (
+        {f"google:{doc}" for doc, _ in wanted.docs},
+        {f"google:{doc}" for doc in wanted.not_docs},
+    )
+
+
+def drive_link_as(tmp_path, *paths: str) -> str:
+    """The channel with the Drive file also linked as each of these kinds of file."""
+    links = [f"<https://docs.google.com/{path}/d/FAKE-FILE-0010/edit>" for path in paths]
+    return edited(
+        tmp_path, "references_channel.txt", DRIVE_LINK, " and ".join([DRIVE_LINK, *links])
+    )
+
+
+def keep_in_log(config, *keys: str, **changes) -> None:
+    """Keep only these sources in the saved log, changed as given."""
+    entries = [entry | changes for key, entry in log(config).items() if key in keys]
+    assert len(entries) == len(keys)
+    path = config.data_dir / "references" / "references.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+
+
+# Not answers: a range, and letters past the list, where the sheet and slides would be.
+@pytest.mark.parametrize(
+    "typed, is_answer",
+    [
+        ("all", True),
+        ("none", True),
+        ("all but a", True),
+        ("all but b-d", False),
+        ("all but e", False),
+        ("all but f", False),
+    ],
+)
+def test_must_refuse_167_8_no_answer_reaches_a_new_sheet_or_slides_file(
+    config, export, terminal, typed, is_answer
+):
+    export()
+    code, screen = answer(config, typed + "\n")
+    assert "FAKE-SHEET" not in screen and "FAKE-SLIDES" not in screen
+    assert len(items(screen)) == 4 and "4 new canvas(es) and Google file(s)" in screen
+    assert code == (0 if is_answer else 1)
+    assert set(decisions(config)) == (set(LISTED) if is_answer else set())
+    build(config)
+    for key in (SHEET, SLIDES):
+        assert (log(config)[key]["state"], log(config)[key]["reason"]) == (
+            "not-collected",
+            ONLY_DOCS,
+        )
+
+
+# Saved by a version from before #167, they're new.
+@pytest.mark.parametrize("saved", ["new", "not-collected"])
+def test_must_refuse_167_8_with_only_sheets_and_slides_nothing_is_waiting(
+    config, export, terminal, saved, capsys
+):
+    export()
+    reason = None if saved == "new" else ONLY_DOCS
+    keep_in_log(config, SHEET, SLIDES, state=saved, reason=reason)
+    assert answer(config, "all\n") == (0, "Nothing is waiting for review.\n")
+    capsys.readouterr()  # what the saves above printed
+    # The export's review says the same, so its rounds end with no question and no Claude.
+    asked: list[str] = []
+    said: list[str] = []
+    assert producer_export.collect_canvases(
+        config, lambda *a: asked.append("claude"), [], asked.append, said.append
+    )
+    assert asked == [] and said == ["\nThe review:"]
+    assert capsys.readouterr().out == "Nothing is waiting for review.\n"
+    assert not approvals_file(config).exists()
+
+
+def test_must_refuse_167_8_the_build_doesnt_count_sheets_and_slides_as_waiting(
+    config, export, terminal
+):
+    assert "4 canvas(es) or Google file(s) are waiting for review." in export()
+    answer(config, "all\n")
+    report = build(config)
+    assert "waiting for review" not in report
+    assert "4 Google file(s)" in report  # still in the log, and still counted in it
+    assert {SHEET, SLIDES} <= set(log(config))
+
+
+@pytest.mark.parametrize("key", [SHEET, SLIDES])
+@pytest.mark.parametrize(
+    "decision, state",
+    [("approved", "approved"), ("skipped", "declined"), ("withdrawn", "withdrawn")],
+)
+def test_must_refuse_167_8_an_earlier_answer_never_changes(
+    config, export, terminal, key, decision, state
+):
+    approvals.record(approvals_file(config), [(key, decision)], "all", T0)
+    before = approvals_file(config).read_bytes()
+    export()
+    assert (log(config)[key]["state"], log(config)[key]["reason"]) == (state, ONLY_DOCS)
+    assert approvals_file(config).read_bytes() == before  # the build never writes it
+    code, screen = answer(config, "all\n")
+    assert code == 0 and "FAKE-SHEET" not in screen and "FAKE-SLIDES" not in screen
+    assert approvals_file(config).read_bytes().startswith(before)  # only added to
+    assert decisions(config) == {key: decision} | dict.fromkeys(LISTED, "approved")
+    build(config)
+    assert log(config)[key]["state"] == state
+    fetched, left_out = fetched_or_left_out(config)
+    assert fetched == {DOC, DRIVE}
+    assert left_out == ({key} if decision == "approved" else set())
+
+
+@pytest.mark.parametrize("key, kind", [(SHEET, "Google Sheet"), (SLIDES, "Google Slides")])
+def test_an_approved_sheet_or_slides_file_can_still_be_withdrawn(
+    config, export, terminal, key, kind
+):
+    approvals.record(approvals_file(config), [(key, "approved")], "all", T0)
+    export()
+    assert fetched_or_left_out(config) == (set(), {key})
+    code, screen = answer(config, "a\n", "withdraw")
+    assert code == 0 and "Withdrawn: 1." in screen
+    assert [line.split(" · ")[0] for line in items(screen)] == [f"a) {kind}"]
+    assert decisions(config) == {key: "withdrawn"}
+    assert fetched_or_left_out(config) == (set(), set())
+    build(config)
+    assert log(config)[key]["state"] == "withdrawn"
+    assert "Nothing was approved at review" in answer(config, "\n", "withdraw")[1]
+    assert len(items(answer(config, "\n")[1])) == 4
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+def test_must_refuse_167_8_a_drive_link_found_to_be_a_sheet_or_slides_leaves_the_list(
+    config, export, terminal, tmp_path, path
+):
+    export()
+    assert "b) Google Drive file · https://drive.google.com/" in answer(config, "\n")[1]
+    export(LATER, drive_link_as(tmp_path, path))
+    _, screen = answer(config, "all\n")
+    assert "FAKE-FILE" not in screen
+    assert set(decisions(config)) == {DOC, TEAM_NOTES, TAB}
+    assert log(config)[DRIVE]["reason"] == ONLY_DOCS
+    # Linked as a Doc after that, it's offered: the newest known type decides.
+    export(LATER + timedelta(days=1), drive_link_as(tmp_path, path, "document"))
+    assert [line.split(" · ")[0] for line in items(answer(config, "\n")[1])] == ["a) Google Doc"]
+
+
+@pytest.mark.parametrize(
+    "decision, state",
+    [("approved", "approved"), ("skipped", "declined"), ("withdrawn", "withdrawn")],
+)
+def test_must_refuse_167_8_an_answer_about_a_drive_link_holds_whatever_its_type_becomes(
+    config, export, terminal, tmp_path, decision, state
+):
+    approvals.record(approvals_file(config), [(DRIVE, decision)], "all", T0)
+    approved = {DRIVE} if decision == "approved" else set()
+    for days, paths, expected in (
+        (0, [], (approved, set())),
+        (1, ["spreadsheets"], (set(), approved)),
+        (2, ["spreadsheets", "document"], (approved, set())),
+    ):
+        export(T0 + timedelta(days=days), drive_link_as(tmp_path, *paths))
+        assert log(config)[DRIVE]["state"] == state
+        assert "FAKE-FILE" not in answer(config, "\n")[1]
+        assert fetched_or_left_out(config) == expected
+    assert decisions(config) == {DRIVE: decision}
+
+
+def test_must_refuse_167_8_a_file_taken_out_of_config_isnt_offered_when_its_type_changes(
+    config, export, terminal, tmp_path
+):
+    # Leaving google_docs withdraws it, and only its state in the log shows that. So the
+    # state stays while it's known as a sheet.
+    listed = replace(config, google_docs=(DRIVE.removeprefix("google:"),))
+    export(T0, drive_link_as(tmp_path, "spreadsheets"), listed)
+    assert log(config)[DRIVE]["state"] == "approved"
+    assert fetched_or_left_out(listed) == (set(), {DRIVE})
+    build(config)  # no longer listed
+    assert log(config)[DRIVE]["state"] == "withdrawn"
+    export(LATER, drive_link_as(tmp_path, "spreadsheets", "document"))
+    assert (log(config)[DRIVE]["type"], log(config)[DRIVE]["state"]) == ("google-doc", "withdrawn")
+    assert "FAKE-FILE" not in answer(config, "\n")[1]
+
+
+def test_must_refuse_167_8_a_type_found_while_the_list_is_shown_records_nothing(
+    config, export, terminal, capsys
+):
+    export()
+    path = config.data_dir / "references" / "references.jsonl"
+
+    def a_build_finds_its_type():
+        text = path.read_text(encoding="utf-8")
+        assert text.count('"google-file"') == 1
+        path.write_text(text.replace('"google-file"', '"google-sheet"'), encoding="utf-8")
+
+    assert answer(config, "all\n", meanwhile=a_build_finds_its_type)[0] == 1
+    assert "Something changed while the list was shown" in capsys.readouterr().err
+    assert not approvals_file(config).exists()
+
+
 # The answers
 
 
@@ -206,9 +412,9 @@ def test_letters_go_past_z():
     [
         ("all", []),
         ("none", LISTED),
-        ("all but b, d", [SHEET, DRIVE]),
-        ("all but b,d", [SHEET, DRIVE]),
-        ("  ALL  but  b   d ", [SHEET, DRIVE]),
+        ("all but b, d", [DRIVE, TAB]),
+        ("all but b,d", [DRIVE, TAB]),
+        ("  ALL  but  b   d ", [DRIVE, TAB]),
     ],
 )
 def test_each_answer_records_the_right_decisions(config, export, terminal, typed, skipped):
@@ -216,7 +422,7 @@ def test_each_answer_records_the_right_decisions(config, export, terminal, typed
     code, screen = answer(config, typed + "\n")
     assert code == 0
     assert decisions(config) == {key: "skipped" if key in skipped else "approved" for key in LISTED}
-    assert f"Recorded: {6 - len(skipped)} approved, {len(skipped)} skipped." in screen
+    assert f"Recorded: {4 - len(skipped)} approved, {len(skipped)} skipped." in screen
     rows = [json.loads(line) for line in approvals_file(config).read_text().split("\n") if line]
     assert {row["answer"] for row in rows} == {" ".join(typed.lower().split())}
     assert {row["at"] for row in rows} == {"2026-10-08T13:00:00Z"}
@@ -239,7 +445,7 @@ def test_under_the_export_the_review_leaves_out_the_hand_run_steps(config, expor
         config, Typed("all\n"), screen, now=T0 + timedelta(hours=1), under_export=True
     )
     assert code == 0
-    assert "Recorded: 6 approved, 0 skipped." in screen.getvalue()
+    assert "Recorded: 4 approved, 0 skipped." in screen.getvalue()
     assert HAND_RUN not in screen.getvalue()
     assert "The next /slack-export reads" not in screen.getvalue()
     assert set(decisions(config).values()) == {"approved"}  # recorded as by hand
@@ -277,7 +483,7 @@ def test_no_answer_approves_nothing_and_the_items_stay_on_the_list(config, expor
     assert code == 0
     assert "No answer, so nothing was recorded." in screen
     assert not approvals_file(config).exists()
-    assert len(items(answer(config, "\n")[1])) == 6
+    assert len(items(answer(config, "\n")[1])) == 4
     build(config)
     assert {log(config)[key]["state"] for key in LISTED} == {"new"}
 
@@ -366,12 +572,12 @@ def test_another_review_while_the_list_is_shown_records_nothing(config, export, 
     export()
 
     def another_review():
-        approvals.record(approvals_file(config), [(SHEET, "skipped")], "none", T0)
+        approvals.record(approvals_file(config), [(DRIVE, "skipped")], "none", T0)
 
     code, _ = answer(config, "all\n", meanwhile=another_review)
     assert code == 1
     assert "Something changed while the list was shown" in capsys.readouterr().err
-    assert decisions(config) == {SHEET: "skipped"}
+    assert decisions(config) == {DRIVE: "skipped"}
 
 
 def test_a_withdrawal_while_the_withdraw_list_is_shown_records_nothing(
@@ -605,13 +811,13 @@ def test_a_source_with_no_link_left_in_any_latest_read_isnt_listed(
     config, export, terminal, tmp_path
 ):
     # Must refuse 10: no link, then link, then no link.
-    without = edited(tmp_path, "references_channel.txt", SHEET_LINK, "the sheet")
+    without = edited(tmp_path, "references_channel.txt", DRIVE_LINK, "the recording")
     export(T0, without)
     export(T0 + timedelta(days=1))
     export(T0 + timedelta(days=2), without)
     _, screen = answer(config, "\n")
-    assert len(items(screen)) == 5
-    assert "FAKE-SHEET" not in screen
+    assert len(items(screen)) == 3
+    assert "FAKE-FILE" not in screen
 
 
 # Withdraw
@@ -620,10 +826,10 @@ def test_a_source_with_no_link_left_in_any_latest_read_isnt_listed(
 def test_a_withdrawn_canvas_isnt_read_from_the_next_run_or_asked_about_again(
     config, export, terminal, slack_hook
 ):
-    # Must refuse 11. Approved, sorted by key: a) to d) the Google files, e) and f) canvases.
+    # Must refuse 11. Approved, sorted by key: a) and b) the Google files, c) and d) canvases.
     export()
     answer(config, "all\n")
-    code, screen = answer(config, "e\n", "withdraw")
+    code, screen = answer(config, "c\n", "withdraw")
     assert code == 0
     assert "collected stays in your data folder for now" in screen
     assert "Withdrawn: 1. diffdata stops reading them from the next /slack-export," in screen
@@ -635,7 +841,7 @@ def test_a_withdrawn_canvas_isnt_read_from_the_next_run_or_asked_about_again(
     build(config)
     assert log(config)[TEAM_NOTES]["state"] == "withdrawn"
     assert answer(config, "\n")[1] == "Nothing is waiting for review.\n"
-    assert len(items(answer(config, "\n", "withdraw")[1])) == 5
+    assert len(items(answer(config, "\n", "withdraw")[1])) == 3
 
 
 def test_withdrawing_a_canvas_also_listed_in_config_says_to_remove_it_there(
@@ -644,11 +850,11 @@ def test_withdrawing_a_canvas_also_listed_in_config_says_to_remove_it_there(
     export()
     answer(config, "all\n")
     listed_too = replace(config, slack_canvases=(CANVAS, "F00000014"))
-    code, screen = answer(config, "f\n", "withdraw", settings=listed_too)
+    code, screen = answer(config, "d\n", "withdraw", settings=listed_too)
     assert code == 0
-    assert "f) Slack canvas · ID F00000014" in screen and "· also listed in config.toml" in screen
+    assert "d) Slack canvas · ID F00000014" in screen and "· also listed in config.toml" in screen
     assert decisions(config)[TAB] == "withdrawn"  # still recorded
-    assert "Also listed in slack_canvases in config.toml: f." in screen
+    assert "Also listed in slack_canvases in config.toml: d." in screen
     begin(listed_too, [f"example-channel={CHANNEL}"], now=LATER)
     assert "F00000014" in open_run(config.data_dir).canvases  # config.toml is its own opt-in
 
@@ -790,7 +996,7 @@ def test_an_approvals_file_diffdata_cant_read_is_never_written(
 ):
     # Must refuse 13: review and withdraw refuse, so no earlier skip or withdrawal is lost.
     export()
-    answer(config, "all but e\n")
+    answer(config, "all but c\n")
     with approvals_file(config).open("a") as f:
         f.write(damage + "\n")
     before = approvals_file(config).read_bytes()
@@ -843,8 +1049,8 @@ def test_withdraw_works_when_diffdata_cant_read_the_reference_log(config, export
     damage_the_reference_log(config)
     code, screen = answer(config, "all\n", "withdraw")
     assert code == 0
-    assert "Withdrawn: 6." in screen
-    assert len(items(screen)) == 6
+    assert "Withdrawn: 4." in screen
+    assert len(items(screen)) == 4
     assert TAB.removeprefix("slack-file:") in screen
     assert set(decisions(config).values()) == {"withdrawn"}
 
@@ -864,13 +1070,13 @@ def test_the_latest_decision_wins(tmp_path):
 def test_the_build_says_how_many_are_waiting_with_counts_only(config, export, terminal):
     # Must refuse 14.
     report = export()
-    assert "6 canvas(es) or Google file(s) are waiting for review." in report
+    assert "4 canvas(es) or Google file(s) are waiting for review." in report
     assert "uv run diffdata consent review" in report
     answer(config, "all but b\n")
     report = build(config)
     assert "waiting for review" not in report
     states = {key: entry["state"] for key, entry in log(config).items() if key in LISTED}
-    assert states == {key: "declined" if key == SHEET else "approved" for key in LISTED}
+    assert states == {key: "declined" if key == DRIVE else "approved" for key in LISTED}
     for private in PRIVATE:
         assert private not in report
 
@@ -889,11 +1095,11 @@ def test_a_crafted_title_cant_pose_as_another_item(config, export, terminal):
     path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
     _, screen = answer(config, "\n")
     lines = items(screen)
-    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)", "e)", "f)"]
-    assert lines[4].startswith(
-        'e) Slack canvas · ID F00000013, with no link in the saved data · "Team notes b) '
+    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)"]
+    assert lines[2].startswith(
+        'c) Slack canvas · ID F00000013, with no link in the saved data · "Team notes b) '
     )
-    assert "FAKE-OTHER-0001" not in "".join(lines[:4] + lines[5:])
+    assert "FAKE-OTHER-0001" not in "".join(lines[:2] + lines[3:])
     assert "\x1b" not in screen and "\u202e" not in screen and "\u2028" not in screen
 
 
@@ -943,11 +1149,11 @@ def test_a_title_that_wraps_at_the_windows_edge_cant_start_a_line_like_an_item(
             entry["title"] = padding + " " + fake
     path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
     screen = answer(config, "\n")[1]
-    assert [line[:2] for line in items(screen)] == ["a)", "b)", "c)", "d)", "e)", "f)"]
+    assert [line[:2] for line in items(screen)] == ["a)", "b)", "c)", "d)"]
     block = screen.split("\n")
     block = block[block.index(items(screen)[0]) :]
     block = block[: block.index("")]  # the items, down to the blank line after them
-    assert all(re.match(r"[a-f]\) |    \S", line) for line in block)
+    assert all(re.match(r"[a-d]\) |    \S", line) for line in block)
     assert all(shown_width(line) < width for line in block)
     # The real link is all there, split only across indented lines.
     joined = "".join(line.removeprefix("    ") for line in block)

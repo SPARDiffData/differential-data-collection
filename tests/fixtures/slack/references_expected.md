@@ -11,8 +11,8 @@ Every source the saved Slack data points to, once each, with every place it was 
 
 - Slack canvases: 3 (1 collected, 2 new)
 - Google Docs: 1 (1 new)
-- Google Sheets: 1 (1 new)
-- Google Slides: 1 (1 new)
+- Google Sheets: 1 (1 not collected)
+- Google Slides: 1 (1 not collected)
 - Google Drive files: 1 (1 new)
 - Slack attachments: 3 (3 not collected)
 - Other links: 4 (4 not collected)
@@ -62,7 +62,7 @@ New: waiting for review. To approve or skip it, run uv run diffdata consent revi
 
 ### Budget sheet
 
-New: waiting for review. To approve or skip it, run uv run diffdata consent review.
+Not collected: only Google Docs are fetched.
 
 - Key: `google:FAKE-SHEET-0010`
 - Link: https://docs.google.com/spreadsheets/d/FAKE-SHEET-0010/edit#gid=0
@@ -73,7 +73,7 @@ New: waiting for review. To approve or skip it, run uv run diffdata consent revi
 
 ### Review slides
 
-New: waiting for review. To approve or skip it, run uv run diffdata consent review.
+Not collected: only Google Docs are fetched.
 
 - Key: `google:FAKE-SLIDES-0010`
 - Link: https://docs.google.com/presentation/d/FAKE-SLIDES-0010/edit

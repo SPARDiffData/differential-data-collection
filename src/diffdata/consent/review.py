@@ -9,7 +9,8 @@ command's input, so Windows is asked whether the input is a real console.
 
 Review lists what the next build would mark new (discover/references.py): canvases and
 Google files with a current link from a place still opted in, and no decision yet.
-Attachments and ordinary links are never on it. The answer is one of:
+Attachments, ordinary links, and files known to be Google Sheets or Slides are never on it
+(#167). The answer is one of:
   all            approve them all
   all but b, d   approve all but those letters, which are skipped
   none           skip them all

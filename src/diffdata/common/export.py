@@ -82,6 +82,7 @@ from diffdata.collect import google_fetch, google_signin
 from diffdata.common import check, history
 from diffdata.common.config import ConfigError, channel_id, load_config
 from diffdata.common.paths import UnsafeDataDirError
+from diffdata.common.typed_ahead import drop_typed_ahead
 from diffdata.consent import approvals, review
 from diffdata.consent.approvals import ApprovalsError
 from diffdata.discover import references, slack_export, slack_inbox, team_optouts
@@ -572,20 +573,6 @@ def fresh(ask: Ask, question: str) -> str:
     """The answer, typed after the question shows: anything pasted ahead is dropped first."""
     drop_typed_ahead()
     return ask(question).strip().lower()
-
-
-def drop_typed_ahead() -> None:
-    """Drop anything typed or pasted before a question shows, so it can't answer it."""
-    if termios is not None:
-        try:
-            termios.tcflush(sys.stdin, termios.TCIFLUSH)
-        except (OSError, ValueError, termios.error):
-            pass
-    elif sys.platform == "win32":
-        import msvcrt
-
-        while msvcrt.kbhit():
-            msvcrt.getwch()
 
 
 def yes(ask: Ask, say: Say, question: str) -> bool:
