@@ -407,6 +407,11 @@ def run_google_docs_step(args: argparse.Namespace) -> int:
         # is shown (#167, must-refuse 3).
         print(f"diffdata: stopped on an unexpected {type(e).__name__}.", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        if args.step != "sign-in":
+            raise
+        print("\ndiffdata collect google-docs sign-in: stopped.")
+        return 130
     print(report)
     return 0
 

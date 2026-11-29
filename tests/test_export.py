@@ -1458,6 +1458,47 @@ def test_anything_but_y_carries_on_without_the_unpicked_docs(world, answer):
     assert "read: 1" in results(w) and "not picked at sign-in: 1" in results(w)
 
 
+def test_ctrl_d_at_the_retry_question_stops_the_export(world):
+    w = ready(world, [""], picks=[{A}])  # no answer left, so the question gets EOFError
+    assert run(w) == 130
+    assert len(retries(w)) == 1 and w.asked[-1] == retries(w)[0]
+    # As at the first Google question: nothing is scrubbed or pushed after it.
+    assert w.calls == ["review", "google sign-in", "google fetch"]
+    text = "\n".join(w.said)
+    assert "The Google step stopped" not in text and export.GOOGLE_FAILED not in text
+    assert w.said[-1] == f"\ndiffdata export: stopped. {export.AGAIN}"
+
+
+def test_ctrl_d_at_the_first_google_question_stops_the_export(world):
+    w = ready(world, [])
+    assert run(w) == 130
+    assert "Google Doc(s)" in w.asked[-1] and w.calls == ["review"]
+
+
+@pytest.mark.parametrize("step", ["sign_in", "collect"])
+@pytest.mark.parametrize("at_retry", [False, True], ids=["first", "retry"])
+def test_an_unexpected_eoferror_thats_not_from_a_question_shows_only_its_type(
+    world, monkeypatch, step, at_retry
+):
+    w = ready(world, ["", "y", "push"] if at_retry else ["", "push"], picks=[{A}, {B}])
+    module = export.google_signin if step == "sign_in" else export.google_fetch
+    real, calls = getattr(module, step), []
+
+    def ends_early(*args, **options):
+        calls.append(1)
+        if len(calls) == (2 if at_retry else 1):
+            raise EOFError(f"/made/up/path/{B}")
+        return real(*args, **options)
+
+    monkeypatch.setattr(module, step, ends_early)
+    assert run(w) == 0
+    text = "\n".join(w.said)
+    assert text.count("The Google step stopped on EOFError.") == 1
+    assert "/made/up/path" not in text and A not in text and B not in text
+    assert len(retries(w)) == at_retry and w.answers == []
+    assert w.calls[-3:] == ["scrub", "push", "clean-history"]  # with the typed push, as before
+
+
 def test_yes_to_the_retry_fetches_only_what_was_missed_and_picked_this_time(world):
     # The second sign-in's picks are C only. A's and B's earlier results stand.
     w = ready(world, ["", "y", ""], docs=(A, B, C), picks=[{A}, {C}])

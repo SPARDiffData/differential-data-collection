@@ -33,6 +33,7 @@ import io
 import json
 import os
 import secrets
+import socketserver
 import tempfile
 import threading
 import time
@@ -231,9 +232,6 @@ class LocalPage(http.server.ThreadingHTTPServer):
     allow_reuse_port = False
 
     def __init__(self, state: str, wait: float = WAIT):
-        # One time limit for the whole sign-in. After it, nothing is redirected or accepted,
-        # even if whatever called this is still busy opening the browser.
-        self.deadline = time.monotonic() + wait
         self.state = state
         self.start_path = f"/{secrets.token_urlsafe(32)}"
         self.link: str | None = None  # Google's sign-in, until it's been used
@@ -251,6 +249,15 @@ class LocalPage(http.server.ThreadingHTTPServer):
         # blocking, and PageRequest.timeout then limits its waits.
         self.socket.settimeout(SLICE)
         self.address = f"http://127.0.0.1:{self.server_port}"
+        # One time limit for the whole sign-in. After it, nothing is redirected or accepted,
+        # even if whatever called this is still busy opening the browser. It starts last, so
+        # slow setup can't use it up. Nothing is answered before start().
+        self.deadline = time.monotonic() + wait
+
+    def server_bind(self) -> None:
+        """HTTPServer's own, without its reverse name lookup, which can be slow."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def start(self, link: str) -> str:
         """Start answering. Returns the one-time address that leads to `link`."""

@@ -662,7 +662,8 @@ class GoogleStep:
     chosen: list[str] = field(default_factory=list, repr=False)  # the docs for this export
     signed: google_signin.SignedIn | None = None  # the newest sign-in this time
     results: dict[str, str] = field(default_factory=dict, repr=False)  # each doc's newest
-    older: set[str] = field(default_factory=set, repr=False)  # those that got older text only
+    # Those whose fetch got text that couldn't be confirmed as current.
+    unconfirmed: set[str] = field(default_factory=set, repr=False)
 
     def was_picked(self, doc: str) -> bool | None:
         """Whether the newest sign-in picked this doc. None if there was none, or it didn't
@@ -712,15 +713,21 @@ class GoogleStep:
         finally:
             for doc, outcome in outcomes.items():
                 self.results[doc] = google_fetch.result_of(outcome, self.was_picked(doc))
-            got_older = {d for d, o in outcomes.items() if o == google_fetch.OLDER_TEXT}
-            self.older = (self.older - set(outcomes)) | got_older
+            found = {d for d, o in outcomes.items() if o == google_fetch.UNCONFIRMED}
+            self.unconfirmed = (self.unconfirmed - set(outcomes)) | found
+
+
+class QuestionEnded(EOFError):
+    """Ctrl+D (Ctrl+Z then Enter on Windows) at a question. Not any other EOFError."""
 
 
 def keep_going(step: Callable[[], object], say: Say) -> None:
     """Run part of the Google step. If it fails, that's said, and the export goes on (#165).
-    What was already read stays read."""
+    What was already read stays read. Only a question that was ended stops the export."""
     try:
         step()
+    except QuestionEnded:
+        raise
     except google_signin.SignInError as e:  # its message never holds the token or an ID
         say(f"{e}\n{GOOGLE_FAILED}")
     except Exception as e:
@@ -729,10 +736,10 @@ def keep_going(step: Callable[[], object], say: Say) -> None:
 
 
 def fetch_google(step: GoogleStep, say: Say) -> None:
-    """The fetch, after a sign-in if any doc's newest fetch didn't get its current text or
-    find it unchanged. If Google
-    refuses the sign-in, one new sign-in, and only the docs not read yet are asked for
-    again: the new one may not reach those the first one read."""
+    """The fetch, after a sign-in if any doc's newest saved fetch didn't get its current
+    text or find it unchanged. If Google refuses the sign-in, one new sign-in, and only the
+    docs not read yet are asked for again: the new one may not reach those the first one
+    read."""
     config, docs, found = step.now()
     if not docs:
         say(NONE_LEFT if found.approvals_read else NONE_READABLE)
@@ -766,7 +773,11 @@ def offer_retry(step: GoogleStep, ask: Ask, say: Say) -> None:
         f"{len(missed)} approved or listed doc(s) weren't picked. Sign in again to pick "
         "them? [y/N] "
     )
-    if fresh(ask, question) not in ("y", "yes"):
+    try:
+        answer = fresh(ask, question)
+    except EOFError:
+        raise QuestionEnded from None
+    if answer not in ("y", "yes"):
         return
     say("Select every doc again, also the ones you picked before, so later exports can read them.")
     signed = step.sign_in(missed, say)
@@ -832,13 +843,14 @@ def say_results(step: GoogleStep, say: Say) -> None:
     if unread := files - read:
         say(
             f"Not read on this export: {len(unread)}. Using the copy from an earlier fetch: "
-            f"{len(unread & copies - step.older)}. Never fetched, so not scrubbed or pushed: "
+            f"{len(unread & copies - step.unconfirmed)}. Never fetched, so not scrubbed or pushed: "
             f"{len(never)}."
         )
-    if older := unread & copies & step.older:
+    if unconfirmed := unread & copies & step.unconfirmed:
         say(
-            f"Only older text could be fetched: {len(older)}. Their copies may use it, and "
-            "don't count as read."
+            f"Current text couldn't be confirmed: {len(unconfirmed)}. Their copies may not have "
+            "it. They may come from this fetch or an earlier one, so they aren't counted above "
+            "as earlier copies. These docs don't count as read."
         )
     if empty := files - copies - never:
         say(

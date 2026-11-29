@@ -1114,7 +1114,7 @@ def test_must_refuse_167_6_what_each_part_proves_about_the_current_text(
 def test_must_refuse_167_6_the_current_revision_listed_without_its_text_isnt_a_read(tmp_path):
     google = part_of_doc(False, False, {"1": OLDER, "2": CURRENT})
     del google.docs[DOC]["revisions"][1]["exportLinks"]  # only the older one's text
-    assert fetch_outcome(tmp_path, google) == google_fetch.OLDER_TEXT
+    assert fetch_outcome(tmp_path, google) == google_fetch.UNCONFIRMED
     assert "revision-1.txt" in fetches(tmp_path)[0].files
     assert google_fetch.last_read(tmp_path, DOC) is None
 
@@ -1124,7 +1124,7 @@ def test_must_refuse_167_6_an_older_revisions_text_after_a_read_isnt_a_new_read(
     assert fetch_outcome(tmp_path, first) == google_fetch.NO_CHANGELOG
     changed = part_of_doc(False, False, {"1": OLDER, "2": CURRENT})
     changed.docs[DOC]["modifiedTime"] = "2026-10-11T08:00:00.000Z"
-    assert fetch_outcome(tmp_path, changed, LATER) == google_fetch.OLDER_TEXT
+    assert fetch_outcome(tmp_path, changed, LATER) == google_fetch.UNCONFIRMED
     assert google_fetch.last_read(tmp_path, DOC) == WHEN
     assert not google_fetch.newest_is_read(tmp_path, DOC)
 
@@ -1138,13 +1138,40 @@ def test_current_text_already_saved_and_unchanged_is_a_read_though_the_export_fa
 
 def test_a_changelog_that_wasnt_current_is_tried_again_without_saving_it_twice(tmp_path):
     google = part_of_doc(False, True, {"1": OLDER, "2": OLDER})
-    assert fetch_outcome(tmp_path, google) == google_fetch.OLDER_TEXT
-    assert fetch_outcome(tmp_path, google, LATER) == google_fetch.NO_TEXT
+    assert fetch_outcome(tmp_path, google) == google_fetch.UNCONFIRMED
+    assert fetch_outcome(tmp_path, google, LATER) == google_fetch.UNCONFIRMED
     assert sum("changelog.json" in f.files for f in fetches(tmp_path)) == 1
     google.fail.clear()  # now the export works
     later = datetime(2026, 10, 12, 9, 0, tzinfo=UTC)
     assert fetch_outcome(tmp_path, google, later) == google_fetch.NEW
     assert "export.txt" in fetches(tmp_path)[-1].files
+
+
+@pytest.mark.parametrize(
+    "whole, revisions, reason",
+    [
+        (True, {"1": OLDER, "2": OLDER}, google_fetch.UNCONFIRMED),
+        (True, {"2": "2026-10-09T09:00:00.001Z"}, google_fetch.UNCONFIRMED),
+        (False, {"1": OLDER}, google_fetch.UNCONFIRMED),
+        (False, {}, google_fetch.NO_TEXT),  # no text came at all
+    ],
+)
+def test_repeated_fetches_with_no_confirmed_text_give_the_same_reason(
+    tmp_path, whole, revisions, reason
+):
+    google = part_of_doc(False, whole, revisions)
+    reports = []
+    for hour in range(4):
+        outcomes = {}
+        now = LATER.replace(hour=hour)
+        config = config_for(tmp_path, DOC)
+        report = google_fetch.collect(config, google, TOKEN, lambda _: None, now, outcomes=outcomes)
+        assert outcomes == {DOC: reason}
+        assert not google_fetch.newest_is_read(tmp_path, DOC)
+        assert "1 failed" in report and "lder text" not in report
+        reports.append([line for line in report.splitlines() if line.startswith("Entry 1")])
+    said = f"Entry 1: {reason}, so it doesn't count as read. It's tried again on the next run."
+    assert said in reports[0] and reports == [reports[0]] * 4
 
 
 def test_a_newest_fetch_that_only_says_why_isnt_a_read(tmp_path):
@@ -1195,7 +1222,7 @@ def test_must_refuse_167_6_a_list_thats_behind_isnt_current_after_the_time_is_se
     # the doc's current revision.
     google = part_of_doc(False, whole, {"2": CURRENT})
     google.docs[DOC]["modifiedTime"] = OLDER
-    assert fetch_outcome(tmp_path, google) == google_fetch.OLDER_TEXT
+    assert fetch_outcome(tmp_path, google) == google_fetch.UNCONFIRMED
     assert google_fetch.last_read(tmp_path, DOC) is None
 
 

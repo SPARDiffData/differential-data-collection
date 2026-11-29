@@ -274,7 +274,7 @@ def test_after_a_fetch_that_got_no_current_text_the_next_export_signs_in_again(s
     assert "  read: 1" in step.run("") and len(step.shown) == 2  # now it was, so no more
 
 
-def test_must_refuse_167_6_a_copy_that_may_use_older_text_is_said_apart(step, tmp_path):
+def test_must_refuse_167_6_a_copy_whose_text_isnt_confirmed_is_said_apart(step, tmp_path):
     approve(tmp_path, DOC)
     link = {"text/plain": f"https://docs.google.com/document/d/{DOC}/export"}
     old = {"id": "1", "modifiedTime": "2026-10-01T09:00:00.000Z", "exportLinks": link}
@@ -285,7 +285,42 @@ def test_must_refuse_167_6_a_copy_that_may_use_older_text_is_said_apart(step, tm
     assert step.copies() == {DOC}  # built from the older revision
     assert "  read: 0" in results and "  failed for another reason: 1" in results
     assert "Using the copy from an earlier fetch: 0. Never fetched" in results[-2]
-    assert results[-1].startswith("Only older text could be fetched: 1.")
+    assert results[-1].startswith("Current text couldn't be confirmed: 1. Their copies may not")
+
+
+def test_must_refuse_167_6_exports_that_cant_confirm_the_text_all_say_the_same(step, tmp_path):
+    # DOC's export is refused. Its changelog is whole, but its newest revision's time isn't
+    # exactly the doc's. OTHER is read once, then not picked, so its copy is an earlier one.
+    approve(tmp_path, DOC, OTHER)
+    log_types(tmp_path, **{DOC: "google-doc", OTHER: "google-doc"})
+    off = {"id": "2", "modifiedTime": "2026-10-09T09:00:00.001Z"}
+    step.docs = {DOC: step.google.doc(revisions=[off]), OTHER: step.google.doc()}
+    step.google.fail = {f"files/{DOC}/export?": [403] * 4}
+    step.picks = [{DOC, OTHER}, {DOC}, {DOC}, {DOC}]
+    first = step.run("")
+    later = [step.run("", "n") for _ in range(3)]
+    assert len(step.shown) == 4  # it was never read, so each export opens a sign-in
+    assert step.copies() == {DOC, OTHER}
+    assert first[1:4] == [
+        "  read: 1",
+        "  failed for another reason: 1",
+        "Not read on this export: 1. Using the copy from an earlier fetch: 0. Never fetched, "
+        "so not scrubbed or pushed: 0.",
+    ]
+    assert later[0][1:5] == [
+        "  read: 0",
+        "  not picked at sign-in: 1",
+        "  failed for another reason: 1",
+        "Not read on this export: 2. Using the copy from an earlier fetch: 1. Never fetched, "
+        "so not scrubbed or pushed: 0.",
+    ]
+    warning = (
+        "Current text couldn't be confirmed: 1. Their copies may not have it. They may come "
+        "from this fetch or an earlier one, so they aren't counted above as earlier copies. "
+        "These docs don't count as read."
+    )
+    assert first[4:] == [warning] == later[0][5:]
+    assert later == [later[0]] * 3
 
 
 @pytest.mark.parametrize("when", ["at the question", "at the retry"])

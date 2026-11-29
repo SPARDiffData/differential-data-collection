@@ -9,6 +9,7 @@ import socketserver
 import threading
 import time
 import traceback
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -468,6 +469,63 @@ def test_must_refuse_167_3_an_unexpected_error_in_a_command_shows_only_its_type(
     assert cli.main(["collect", "google-docs", *step]) == 1
     printed = capsys.readouterr()
     assert printed.err == "diffdata: stopped on an unexpected OSError.\n" and printed.out == ""
+
+
+@pytest.mark.parametrize("when", ["opening the browser", "waiting", "asking for the token"])
+def test_ctrl_c_in_the_hand_run_sign_in_says_stopped_and_saves_nothing(
+    monkeypatch, capsys, home, tmp_path, no_real_config, when
+):
+    opened = browser(PICKED if when == "asking for the token" else None)
+    start = google_signin.LocalPage.start
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    def start_page(page, link):
+        if when == "waiting":
+            page.answered.wait = interrupt
+        return start(page, link)
+
+    def open_address(address):
+        opened(address)
+        if when == "opening the browser":
+            interrupt()
+
+    def stand_in(docs):
+        return sign_in(docs, home, opener=interrupt, browser=open_address, timeout=10)
+
+    hand_run_config(tmp_path, no_real_config, LISTED)
+    monkeypatch.setattr(google_signin.LocalPage, "start", start_page)
+    monkeypatch.setattr(google_signin, "sign_in", stand_in)
+    try:
+        code = cli.main(["collect", "google-docs", "sign-in"])
+    except KeyboardInterrupt:  # it would end the whole test run, not only this test
+        pytest.fail("Ctrl+C wasn't handled")
+    assert code == 130
+    printed = capsys.readouterr()
+    (address,) = opened.opened
+    before, after = printed.out.split(address)
+    assert after == "\n\ndiffdata collect google-docs sign-in: stopped.\n" and printed.err == ""
+    assert LISTED not in before and str(tmp_path) not in printed.out
+    assert not (home / "google-token.json").exists() and list(home.glob(".saving-*")) == []
+    assert local_threads() == []
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", urllib.parse.urlparse(address).port), timeout=2)
+
+
+@pytest.mark.parametrize("step", [["build"], []])
+def test_ctrl_c_in_another_step_isnt_called_a_stopped_sign_in(
+    monkeypatch, capsys, tmp_path, no_real_config, step
+):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    hand_run_config(tmp_path, no_real_config, LISTED)
+    monkeypatch.setattr(cli.google_fetch, "collect", interrupt)
+    monkeypatch.setattr(cli.google_fetch, "build_report", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["collect", "google-docs", *step])
+    assert capsys.readouterr().out == ""
 
 
 # #167, must-refuse 1: the picker shows only the docs it's given, and never opens unfiltered
@@ -935,6 +993,71 @@ def test_a_long_browser_start_counts_towards_the_time_limit(home):
 
 
 # #167: one time limit for the sign-in, and a close that can't hang
+
+
+@pytest.mark.parametrize(
+    "owner, slow",
+    [
+        (socketserver.TCPServer, "server_bind"),
+        (socketserver.TCPServer, "server_activate"),
+        (socket.socket, "settimeout"),
+    ],
+)
+def test_slow_server_setup_doesnt_use_up_the_time_limit(home, monkeypatch, owner, slow):
+    # The clock jumps past the whole limit during one part of the setup, with no real wait.
+    late = []
+    clock = types.SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + sum(late))
+    real = getattr(owner, slow)
+
+    def jump_once(self, *args):
+        if not late:
+            late.append(1000)
+        return real(self, *args)
+
+    monkeypatch.setattr(google_signin, "time", clock)
+    monkeypatch.setattr(owner, slow, jump_once)
+    google = FakeGoogle(granted())
+    assert sign_in(DOCS, home, opener=google, browser=browser(PICKED), timeout=10).picked
+    assert late == [1000]
+
+
+def test_the_local_page_never_looks_up_a_name(monkeypatch):
+    # A reverse lookup can be slow. It covers setup, replies, a refused request and an error.
+    looked_up = []
+    for name in (
+        "getfqdn",
+        "gethostbyaddr",
+        "gethostbyname",
+        "gethostbyname_ex",
+        "getnameinfo",
+        "getaddrinfo",
+    ):
+        monkeypatch.setattr(socket, name, lambda *args, name=name, **kw: looked_up.append(name))
+
+    def send(text: bytes) -> bytes:
+        with socket.socket() as connection:  # create_connection() would do a lookup itself
+            connection.settimeout(10)
+            connection.connect(local.server_address)
+            connection.sendall(text)
+            return connection.makefile("rb").read()
+
+    local = google_signin.LocalPage("FAKE-STATE")
+    try:
+        path = urllib.parse.urlparse(local.start("https://accounts.google.com/FAKE")).path
+        assert (local.server_name, local.server_port) == local.server_address
+        assert b" 302 " in send(request_text(local, path))
+        assert b" 404 " in send(request_text(local, "/stray"))
+        assert b" 400 " in send(b"NOT A REAL REQUEST\r\n\r\n")  # logged as an error
+        assert b" 200 " in send(request_text(local, "/?state=FAKE-STATE&code=FAKE-CODE"))
+
+        def boom(self):
+            raise RuntimeError
+
+        monkeypatch.setattr(google_signin.PageRequest, "do_GET", boom)
+        assert send(request_text(local, "/")) == b""
+    finally:
+        local.close()
+    assert looked_up == []
 
 
 def test_after_the_time_limit_nothing_is_redirected_or_accepted(page):

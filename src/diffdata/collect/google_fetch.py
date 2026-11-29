@@ -14,8 +14,8 @@ are fetched at a time (first_docs()).
 
 Every run asks for each doc's metadata and comments. It asks for revisions, the changelog
 and the text export only when Drive says the doc changed since the last fetch that saved
-its history. A revision's own text is fetched only when the whole changelog can't be, as
-the reader's fallback history.
+its whole changelog, or if its current text isn't saved yet. A revision's own text is
+fetched only when the whole changelog can't be, as the reader's fallback history.
 
 What this refuses (from the plan's must-refuse list on #52):
   1   a doc that isn't opted in, even if it was picked: only listed or approved IDs are ever
@@ -78,9 +78,10 @@ CHUNK = 2000
 NO_ACCESS, NOT_FOUND = "no access", "not found"
 NOT_A_DOC, A_FOLDER = "not a Google Doc", "a folder"
 NEW, UNCHANGED, NO_CHANGELOG = "new", "unchanged", "no whole changelog"
-# A fetch without the doc's current text, which doesn't count as a read: one that got only
-# older text, and one that got none. And one that failed.
-OLDER_TEXT, NO_TEXT = "only older text could be fetched", "its text couldn't be fetched"
+# A fetch that doesn't count as a read: one that got text that may or may not be current, and
+# one that got none. And one that failed.
+UNCONFIRMED = "its current text couldn't be confirmed"
+NO_TEXT = "its text couldn't be fetched"
 FAILED = "failed"
 # What became of each doc, as result_of() says it and the export counts it (#167).
 READ = "read"
@@ -422,8 +423,10 @@ def fetch_doc(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[s
         read = held or current_text(modified, files, revisions)
         save_fetch(data, doc_id, fetch_id, at, ROUTE, files)
         if not read:
-            older = any(n == "changelog.json" or n.startswith("revision-") for n in files)
-            return (OLDER_TEXT if older else NO_TEXT), missing
+            # From what this fetch got, even if it was saved before, so asking again gives
+            # the same reason.
+            got = changelog is not None or any(n.startswith("revision-") for n in files)
+            return (UNCONFIRMED if got else NO_TEXT), missing
         return (NO_CHANGELOG if changelog is None else NEW), missing
     save_fetch(data, doc_id, fetch_id, at, ROUTE, files)
     return UNCHANGED, missing
@@ -509,7 +512,8 @@ def last_read(data: Path, doc_id: str) -> datetime | None:
 
 
 def newest_is_read(data: Path, doc_id: str) -> bool:
-    """Whether this doc's newest fetch got its current text, or found it unchanged."""
+    """Whether this doc's newest saved fetch got its current text, or found it unchanged. A
+    failed fetch that saved nothing doesn't change this."""
     fetches, _, _ = read_fetches(document_dir(data, google_doc.SOURCE, doc_id))
     return (
         bool(fetches)
@@ -603,7 +607,7 @@ def collect(
             build_report(config)
         raise
     in_list = sum(doc_id in listed for doc_id, _ in docs)
-    failed = counts[FAILED] + counts[OLDER_TEXT] + counts[NO_TEXT]
+    failed = counts[FAILED] + counts[UNCONFIRMED] + counts[NO_TEXT]
     done = sum(counts[k] for k in (NEW, UNCHANGED, NO_CHANGELOG)) + failed
     report = [
         f"{len(docs)} doc(s) to fetch ({in_list} listed, {len(docs) - in_list} approved at "
@@ -642,7 +646,7 @@ def fetch_one(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[s
             f"{outcome}, so it has no suggestions yet. What could be fetched was saved, and "
             "the changelog is tried again on the next run."
         )
-    elif outcome in (OLDER_TEXT, NO_TEXT):
+    elif outcome in (UNCONFIRMED, NO_TEXT):
         said.append(f"{outcome}, so it doesn't count as read. It's tried again on the next run.")
     return outcome, said
 
