@@ -20,6 +20,7 @@ from diffdata.discover.slack_inbox import begin, open_run
 from diffdata.store import push as store_push
 
 CLAUDE = "/fake/bin/claude"
+A, B, C = (f"FAKE-doc-id-000000000000{n}" for n in (1, 2, 3))
 real_claude_command = export.claude_command
 
 
@@ -82,7 +83,11 @@ class World:
         self.approve_at_review: list[set[str]] = []  # approved by each review, in turn
         self.read: set[str] = set()  # canvases with saved reads
         self.docs: list[str] = []
-        self.fetched: set[str] = set()
+        self.fetched: set[str] = set()  # docs whose newest fetch holds them
+        self.picks: list[set[str]] = []  # picked at each sign-in, in turn; else all shown
+        self.shown: list[list[str]] = []  # the IDs each sign-in's picker got
+        self.asked_for: list[set[str]] = []  # the docs each fetch was told to fetch
+        self.limit_to_picked = False  # whether an unpicked doc's fetch says "not found"
         self.complete = True
         self.pushed_with: list[str | None] = []
         self.last_message: str | None = None  # from the Stop hook's mark (#163)
@@ -147,7 +152,9 @@ def world(tmp_path, monkeypatch):
         monkeypatch.setattr(export.approvals, "approved_canvases", lambda c: sorted(w.approved))
         monkeypatch.setattr(export.references, "canvases_read", lambda d: set(w.read))
         monkeypatch.setattr(
-            export.google_fetch, "to_fetch", lambda c: ([(d, "Entry") for d in w.docs], True)
+            export.google_fetch,
+            "to_fetch",
+            lambda c: export.google_fetch.Wanted([(d, "E") for d in w.docs], True, frozenset()),
         )
         monkeypatch.setattr(
             export.references,
@@ -155,15 +162,23 @@ def world(tmp_path, monkeypatch):
             lambda d: ({f"google:{x}" for x in w.fetched}, {}),
         )
 
-        def sign_in(listed=()):
+        def sign_in(docs):
             w.calls.append("google sign-in")
-            return "Signed in."
+            w.shown.append(list(docs))
+            picked = w.picks.pop(0) if w.picks else set(docs)
+            return export.google_signin.SignedIn(frozenset(docs), frozenset(picked), 0, w.home)
 
-        def collect(config):
+        def collect(config, only, outcomes, picked):
             w.calls.append("google fetch")
-            w.fetched |= set(w.docs)
-            for doc in w.docs:  # a clean copy, where the real fetch's build leaves one
-                write_doc_copy(w.data, doc)
+            w.asked_for.append(set(only))
+            for doc in only:
+                if w.limit_to_picked and not picked(doc):
+                    outcomes[doc] = export.google_fetch.NOT_FOUND
+                    w.fetched.discard(doc)
+                    continue
+                outcomes[doc] = export.google_fetch.NEW
+                w.fetched.add(doc)
+                write_doc_copy(w.data, doc)  # where the real fetch's build leaves one
             return "Fetched."
 
         w.home.mkdir(parents=True, exist_ok=True)
@@ -186,6 +201,11 @@ def write_doc_copy(data: Path, doc: str) -> None:
     folder = data / "documents" / "current"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"google-doc_Fake title_{doc}.md").write_text("Made-up text.\n")
+
+
+def results(w: World) -> str:
+    """What the last lines of the Google step said."""
+    return "\n".join(w.said[next(i for i, s in enumerate(w.said) if "On this export:" in s) :])
 
 
 def run(w: World) -> int:
@@ -271,11 +291,11 @@ def test_approved_canvases_get_another_export_then_another_review(world):
     ]
 
 
-def test_google_docs_are_signed_in_and_fetched_once_then_reviewed(world):
+def test_google_docs_are_signed_in_and_fetched_once_after_the_review(world):
     w = world(["y", "", "push"])
     w.docs = ["FAKE-doc-id-0000000000001"]
     assert run(w) == 0
-    assert w.calls[2:6] == ["review", "google sign-in", "google fetch", "review"]
+    assert w.calls[2:6] == ["review", "google sign-in", "google fetch", "scrub"]
     assert w.calls.count("google fetch") == 1
 
 
@@ -304,7 +324,7 @@ def test_must_refuse_165_2_stop_collects_nothing_more_and_push_still_needs_its_w
     assert run(w) == 0
     assert w.calls == ["claude test", "claude", "review", "scrub"]
     assert "push" not in w.calls and any("Nothing was sent" in s for s in w.said)
-    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
+    assert "Never fetched, so not scrubbed or pushed: 1." in results(w)
 
 
 def test_must_refuse_165_2_a_push_after_stop_is_for_the_manifest_read(world):
@@ -325,7 +345,7 @@ def test_without_a_google_client_the_docs_are_skipped_and_the_export_goes_on(wor
     assert w.calls == ["claude test", "claude", "review", "scrub", "push", "clean-history"]
     text = "\n".join(w.said)
     assert "because your team file has no Google client. Ask the project team" in text
-    assert "Not fetched on this export: 1 Google Doc(s)" in text
+    assert "Never fetched, so not scrubbed or pushed: 1." in results(w)
     assert "google-client.json" not in text  # the producer's step is to ask, not to find files
 
 
@@ -337,7 +357,7 @@ def test_without_a_google_client_the_canvases_still_get_their_round(world):
     assert run(w) == 0
     assert w.calls[2:6] == ["review", "claude", "review", "scrub"]
     assert "google sign-in" not in w.calls and "google fetch" not in w.calls
-    assert "1 approved canvas(es) and 0 Google Doc(s)" in w.asked[1]
+    assert "collect 1 approved canvas(es)" in w.asked[1]
 
 
 def test_must_refuse_165_1_a_doc_not_fetched_is_never_scrubbed_or_counted(world):
@@ -352,31 +372,31 @@ def test_must_refuse_165_1_a_doc_not_fetched_is_never_scrubbed_or_counted(world)
     found, _ = export.scrub_run.sources(w.config)
     assert not [s for s in found if s.kind.startswith("google-doc")]
     assert not any("Fetched" in s for s in w.said)
-    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
+    assert "Never fetched, so not scrubbed or pushed: 1." in results(w)
 
 
 def test_a_failed_google_sign_in_is_said_and_the_export_goes_on(world, monkeypatch):
     w = world(["y", "", "push"])
     w.docs = ["FAKE-doc-id-0000000000001"]
 
-    def sign_in(listed=()):
+    def sign_in(docs):
         w.calls.append("google sign-in")
         raise export.google_signin.SignInError("No answer from the sign-in page: it timed out.")
 
     monkeypatch.setattr(export.google_signin, "sign_in", sign_in)
     assert run(w) == 0
-    assert w.calls[2:6] == ["review", "google sign-in", "review", "scrub"]
+    assert w.calls[2:6] == ["review", "google sign-in", "scrub", "push"]
     assert "google fetch" not in w.calls and "push" in w.calls
     text = "\n".join(w.said)
     assert "it timed out" in text and "goes on without the docs" in text
-    assert "Not fetched on this export: 1 Google Doc(s)" in text
+    assert "Never fetched, so not scrubbed or pushed: 1." in results(w)
 
 
 def test_a_fetch_that_fails_twice_is_said_and_the_export_goes_on(world, monkeypatch):
     w = world(["y", "", "push"])
     w.docs = ["FAKE-doc-id-0000000000001"]
 
-    def collect(config):
+    def collect(config, only, outcomes, picked):
         w.calls.append("google fetch")
         raise export.google_signin.SignInError("Google didn't accept the sign-in.")
 
@@ -384,14 +404,14 @@ def test_a_fetch_that_fails_twice_is_said_and_the_export_goes_on(world, monkeypa
     assert run(w) == 0
     assert w.calls.count("google fetch") == 2  # once more after a new sign-in, then on
     assert "scrub" in w.calls and "push" in w.calls
-    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
+    assert "Never fetched, so not scrubbed or pushed: 1." in results(w)
 
 
 def test_a_network_error_in_the_google_step_shows_only_its_type(world, monkeypatch):
     w = world(["y", "", "push"])
     w.docs = ["FAKE-doc-id-0000000000001"]
 
-    def sign_in(listed=()):
+    def sign_in(docs):
         raise OSError("/made/up/path/FAKE-doc-id-0000000000001")
 
     monkeypatch.setattr(export.google_signin, "sign_in", sign_in)
@@ -417,7 +437,7 @@ def test_fetched_docs_dont_show_as_not_fetched(world):
     w = world(["y", "", "push"])
     w.docs = ["FAKE-doc-id-0000000000001"]
     assert run(w) == 0
-    assert not any("Not fetched" in s for s in w.said)
+    assert "read: 1" in results(w) and "Not read on this export" not in results(w)
 
 
 def test_the_rounds_stop_after_three(world):
@@ -429,21 +449,29 @@ def test_the_rounds_stop_after_three(world):
     assert any("That's 3 rounds" in s for s in w.said)
 
 
-def test_docs_left_at_the_last_round_are_counted_as_not_fetched(world, monkeypatch):
-    w = world(["y", "", "", "", "push"])
+def test_the_last_canvas_round_turning_up_docs_doesnt_skip_the_google_step(world, monkeypatch):
+    w = world(["y", "", "", "", "", "push"])
     w.approve_at_review = [{"F0FAKE001"}, {"F0FAKE002"}, {"F0FAKE003"}, {"F0FAKE004"}]
     original = w.review
 
     def review_that_lists_a_doc_last(config, *rest, **options):
         code = original(config, *rest, **options)
         if w.calls.count("review") == 4:
-            w.docs = ["FAKE-doc-id-0000000000001"]
+            w.docs = [A]
         return code
 
     monkeypatch.setattr(export.review, "run_review", review_that_lists_a_doc_last)
     assert run(w) == 0
-    assert "google fetch" not in w.calls
-    assert any("Not fetched on this export: 1 Google Doc(s)" in s for s in w.said)
+    assert w.calls[-6:] == [
+        "review",
+        "google sign-in",
+        "google fetch",
+        "scrub",
+        "push",
+        "clean-history",
+    ]
+    assert w.shown == [[A]] and any("That's 3 rounds" in s for s in w.said)
+    assert "read: 1" in results(w)
 
 
 def test_a_canvas_that_stays_unread_isnt_tried_again(world):
@@ -874,7 +902,7 @@ def test_a_lost_google_sign_in_signs_in_again_once(world, monkeypatch):
     w.fetched = set(w.docs)  # fetched before, so no sign-in first
     tries = []
 
-    def collect(config):
+    def collect(config, only, outcomes, picked):
         tries.append(1)
         w.calls.append("google fetch")
         if len(tries) == 1:
@@ -884,6 +912,7 @@ def test_a_lost_google_sign_in_signs_in_again_once(world, monkeypatch):
     monkeypatch.setattr(export.google_fetch, "collect", collect)
     assert run(w) == 0
     assert w.calls[3:6] == ["google fetch", "google sign-in", "google fetch"]
+    assert len(tries) == 2
 
 
 # The run's test flag, which tells a test run from an export
@@ -1314,3 +1343,258 @@ def test_the_stop_hook_writes_a_message_with_a_lone_surrogate_and_returns_0(expo
     assert export.claude_finished(payload, under_export(export_folder)) == 0
     written = export.read_mark(export_folder / export.DONE_NAME)
     assert written is not None and written.startswith("Built ? 3.")
+
+
+# #167: one Google step, after the canvases. `ready` starts at the review, with no canvases.
+
+
+def ready(world, answers, docs=(A, B), picks=(), **changes) -> World:
+    w = world(answers, **changes)
+    write_run(w.data, test=False, at=datetime.now(UTC) - timedelta(hours=1))
+    w.docs, w.picks, w.limit_to_picked = list(docs), list(picks), True
+    return w
+
+
+def retries(w: World) -> list[str]:
+    return [q for q in w.asked if "weren't picked" in q]
+
+
+def test_one_sign_in_shows_every_doc_also_those_read_before(world):
+    w = ready(world, ["", ""])
+    w.fetched = {A}
+    run(w)
+    assert w.shown == [[A, B]] and w.asked_for == [{A, B}]
+    assert "2 Google Doc(s)" in w.asked[0] and retries(w) == []
+
+
+def test_canvases_come_before_the_only_sign_in(world):
+    w = ready(world, ["", "", ""])
+    w.approve_at_review = [{"F0FAKE001"}]
+    run(w)
+    assert w.calls == ["review", "claude", "review", "google sign-in", "google fetch", "scrub"]
+
+
+def test_must_refuse_167_1_a_doc_withdrawn_at_the_question_isnt_shown_or_fetched(world):
+    w = ready(world, ["", ""])
+    ask = w.ask
+
+    def withdraw_while_asked(question):
+        if "Google Doc(s)" in question:
+            w.docs.remove(A)
+        return ask(question)
+
+    w.ask = withdraw_while_asked
+    run(w)
+    assert w.shown == [[B]] and w.asked_for == [{B}]
+    assert "listed or approved: 1" in results(w)
+
+
+def test_must_refuse_167_1_with_every_doc_withdrawn_at_the_question_no_sign_in_opens(world):
+    w = ready(world, ["", ""])
+    ask = w.ask
+
+    def withdraw_while_asked(question):
+        w.docs.clear()
+        return ask(question)
+
+    w.ask = withdraw_while_asked
+    run(w)
+    assert w.calls == ["review", "scrub"] and export.NONE_LEFT in w.said
+
+
+def test_must_refuse_167_1_config_toml_is_read_again_before_the_sign_in(world, monkeypatch):
+    # A doc taken out of google_docs while the question waits is a withdrawal too.
+    w = ready(world, ["", ""], google_docs=(A, B))
+    monkeypatch.setattr(
+        export.google_fetch,
+        "to_fetch",
+        lambda c: export.google_fetch.Wanted([(d, "E") for d in c.google_docs], True, frozenset()),
+    )
+    ask = w.ask
+
+    def edit_while_asked(question):
+        w.config = a_config(w.data.parent, google_docs=(B,))
+        return ask(question)
+
+    w.ask = edit_while_asked
+    run(w)
+    assert w.shown == [[B]] and w.asked_for == [{B}]
+
+
+def test_must_refuse_167_1_a_doc_withdrawn_before_the_retry_isnt_shown_or_fetched(world):
+    w = ready(world, ["", "y", ""], docs=(A, B, C), picks=[{A}])
+    ask = w.ask
+
+    def withdraw_while_asked(question):
+        if "weren't picked" in question:
+            w.docs.remove(B)
+        return ask(question)
+
+    w.ask = withdraw_while_asked
+    run(w)
+    assert w.shown == [[A, B, C], [A, C]] and w.asked_for[1] == {C}
+
+
+def test_a_retry_with_every_missed_doc_withdrawn_opens_no_sign_in(world):
+    w = ready(world, ["", "y", ""], picks=[{A}])
+    ask = w.ask
+
+    def withdraw_while_asked(question):
+        if "weren't picked" in question:
+            w.docs.remove(B)
+        return ask(question)
+
+    w.ask = withdraw_while_asked
+    run(w)
+    assert w.calls.count("google sign-in") == 1 and export.NONE_LEFT in w.said
+
+
+@pytest.mark.parametrize("answer", ["", "n", "no", "maybe"])
+def test_anything_but_y_carries_on_without_the_unpicked_docs(world, answer):
+    w = ready(world, ["", answer, ""], picks=[{A}])
+    run(w)
+    assert retries(w) == [
+        "1 approved or listed doc(s) weren't picked. Sign in again to pick them? [y/N] "
+    ]
+    assert w.calls == ["review", "google sign-in", "google fetch", "scrub"]
+    assert "read: 1" in results(w) and "not picked at sign-in: 1" in results(w)
+
+
+def test_yes_to_the_retry_fetches_only_what_was_missed_and_picked_this_time(world):
+    # The second sign-in's picks are C only. A's and B's earlier results stand.
+    w = ready(world, ["", "y", ""], docs=(A, B, C), picks=[{A}, {C}])
+    run(w)
+    assert w.shown == [[A, B, C]] * 2
+    assert w.asked_for == [{A, B, C}, {C}]
+    assert w.fetched == {A, C}  # A's newest fetch still holds it
+    assert "read: 2" in results(w) and "not picked at sign-in: 1" in results(w)
+    assert any("also the ones you picked before" in s for s in w.said)
+
+
+def test_the_retry_is_offered_once_even_if_some_are_still_not_picked(world):
+    w = ready(world, ["", "y", ""], picks=[{A}, set()])
+    run(w)
+    assert len(retries(w)) == 1 and w.calls.count("google sign-in") == 2
+    assert len(w.asked_for) == 1  # nothing new was picked, so nothing is fetched
+    assert "not picked at sign-in: 1" in results(w)
+
+
+def test_typing_ahead_doesnt_answer_the_retry_question(world, monkeypatch):
+    w = ready(world, ["", "", ""], picks=[{A}])
+    dropped = []
+    monkeypatch.setattr(export, "drop_typed_ahead", lambda: dropped.append(len(w.asked)))
+    run(w)
+    assert w.asked.index(retries(w)[0]) in dropped
+
+
+def test_a_retry_that_fails_keeps_what_was_read(world, monkeypatch):
+    w = ready(world, ["", "y", "push"], picks=[{A}])
+    real = export.google_signin.sign_in
+
+    def second_fails(docs):
+        if w.shown:
+            raise export.google_signin.SignInError("The sign-in didn't finish.")
+        return real(docs)
+
+    monkeypatch.setattr(export.google_signin, "sign_in", second_fails)
+    assert run(w) == 0
+    assert "read: 1" in results(w) and "not picked at sign-in: 1" in results(w)
+    assert "push" in w.calls
+
+
+def test_a_retry_whose_fetch_fails_isnt_called_picked_but_not_found(world, monkeypatch):
+    # "Not found" came from before the pick, so it isn't put together with it.
+    w = ready(world, ["", "y", ""], picks=[{A}, {A, B}])
+    real = export.google_fetch.collect
+
+    def second_fails(config, only, outcomes, picked):
+        if w.asked_for:
+            raise export.google_signin.SignInError("Google didn't accept the sign-in.")
+        return real(config, only, outcomes, picked)
+
+    monkeypatch.setattr(export.google_fetch, "collect", second_fails)
+    run(w)
+    assert "read: 1" in results(w) and "failed for another reason: 1" in results(w)
+    assert "said not found" not in results(w)
+
+
+def test_a_refused_sign_in_partway_asks_again_only_for_the_docs_not_read(world, monkeypatch):
+    w = ready(world, ["", ""], picks=[{B}])
+    w.fetched = {A, B}  # so it starts with the saved sign-in
+    real = export.google_fetch.collect
+
+    def refused_after_a(config, only, outcomes, picked):
+        if not w.asked_for:
+            outcomes[A] = export.google_fetch.UNCHANGED
+            w.asked_for.append(set(only))
+            raise export.google_signin.SignInError("Google didn't accept the sign-in.")
+        return real(config, only, outcomes, picked)
+
+    monkeypatch.setattr(export.google_fetch, "collect", refused_after_a)
+    run(w)
+    assert w.shown == [[A, B]] and w.asked_for == [{A, B}, {B}]
+    assert "read: 2" in results(w) and A in w.fetched and retries(w) == []
+
+
+def test_with_a_saved_sign_in_nobody_knows_what_was_picked_so_it_isnt_said(world, monkeypatch):
+    w = ready(world, ["", ""])
+    w.fetched = {A, B}
+
+    def collect(config, only, outcomes, picked):
+        assert picked(A) is None and picked(B) is None
+        outcomes.update({A: export.google_fetch.NEW, B: export.google_fetch.NOT_FOUND})
+        return "Fetched."
+
+    monkeypatch.setattr(export.google_fetch, "collect", collect)
+    run(w)
+    assert "google sign-in" not in w.calls and retries(w) == []
+    assert "not found with the saved sign-in (it can't tell if they were picked): 1" in results(w)
+    assert "not picked at sign-in" not in results(w)
+
+
+@pytest.mark.parametrize("count, left", [(100, 0), (101, 1)])
+def test_an_export_shows_and_fetches_100_docs_and_leaves_the_rest(world, count, left):
+    docs = [f"FAKE-doc-id-{n:013}" for n in range(count)]
+    w = ready(world, ["", "y", ""], docs=docs, picks=[set(docs[:99]), {docs[99]}])
+    run(w)
+    # The retry shows the same 100, though 99 of them have been read by now.
+    assert w.shown == [docs[:100]] * 2 and w.asked_for == [set(docs[:100]), {docs[99]}]
+    assert "read: 100" in results(w) and f"listed or approved: {count}." in results(w)
+    assert ("left for a later export: 1" in results(w)) is bool(left)
+
+
+def test_must_refuse_167_7_stop_at_the_google_question_opens_nothing(world):
+    w = ready(world, ["stop", ""])
+    run(w)
+    assert w.calls == ["review", "scrub"]  # and no push without its word
+    assert "not asked for on this export: 2" in results(w)
+    assert "read: 0" in results(w)
+
+
+def test_must_refuse_167_7_stop_at_the_canvases_skips_the_google_step_too(world):
+    w = ready(world, ["stop", ""])
+    w.approve_at_review = [{"F0FAKE001"}]
+    run(w)
+    assert w.calls == ["review", "scrub"] and len(w.asked) == 2
+    assert "not asked for on this export: 2" in results(w)
+
+
+def test_an_unexpected_error_in_the_google_step_shows_only_its_type_and_goes_on(world, monkeypatch):
+    w = ready(world, ["", "push"])
+
+    def boom(docs):
+        raise KeyError(A)
+
+    monkeypatch.setattr(export.google_signin, "sign_in", boom)
+    assert run(w) == 0
+    assert any("stopped on KeyError" in s for s in w.said) and "push" in w.calls
+    assert not any(A in s for s in w.said)
+
+
+def test_must_refuse_167_3_the_step_never_shows_which_docs(world):
+    w = ready(world, ["", "y", ""], docs=(A, B, C), picks=[{A}, {B}])
+    run(w)
+    shown = "\n".join([*w.said, *w.asked])
+    assert "FAKE-doc-id" not in shown and "google.com" not in shown
+    step = export.GoogleStep([A], {A}, {A}, {A: "new"})
+    assert A not in repr(step)

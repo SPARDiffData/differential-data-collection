@@ -8,7 +8,9 @@ that's also opted in, saves what it got unchanged with `save_fetch()`, and then
 its latest decision in the approvals file is "approved" (consent/approvals.py). A doc must
 be opted in and picked: an opted-in doc that wasn't picked looks like one the login can't
 open. A withdrawn or skipped doc is never asked for, and if the approvals file can't be
-read, only the listed docs are.
+read, only the listed docs are. An approved file the reference log knows is a Sheet or
+Slides file is left out (#167): it's never shown at sign-in or asked for. At most LIMIT docs
+are fetched at a time (first_docs()).
 
 Every run asks for each doc's metadata and comments. It asks for revisions, the changelog
 and the text export only when Drive says the doc changed since the last fetch that saved
@@ -26,6 +28,8 @@ What this refuses (from the plan's must-refuse list on #52):
   10  the token going anywhere but www.googleapis.com and docs.google.com, by a link or
       a redirect. A revision's export redirects to a signed link on
       *.googleusercontent.com, which is followed without the token
+  (#167's item 6: a doc counts as read only when this fetch got its text, and what was
+  picked is known only right after a sign-in, so it's never guessed: see result_of())
   11  a folder, or anything that isn't a Google Doc: refused from its metadata alone
 """
 
@@ -36,15 +40,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from diffdata.collect import google_doc, google_signin
 from diffdata.collect.google_doc import XSSI_PREFIX, Fetch, GoogleDocError, read_fetches, save_fetch
 from diffdata.common.config import Config
 from diffdata.common.documents import DocumentError, document_dir, exact
 from diffdata.consent import approvals
+from diffdata.discover import references
 
 DRIVE = "https://www.googleapis.com/drive/v3"
 CHANGELOG = "https://docs.google.com/document/d/{id}/revisions/load?id={id}&start={start}&end={end}"
@@ -72,6 +78,21 @@ CHUNK = 2000
 NO_ACCESS, NOT_FOUND = "no access", "not found"
 NOT_A_DOC, A_FOLDER = "not a Google Doc", "a folder"
 NEW, UNCHANGED, NO_CHANGELOG = "new", "unchanged", "no whole changelog"
+# A fetch that saved no text: too little to say the doc was read. And one that failed.
+NO_TEXT, FAILED = "its text couldn't be fetched", "failed"
+# What became of each doc, as result_of() says it and the export counts it (#167).
+READ = "read"
+NOT_PICKED = "not picked at sign-in"
+PICKED_NOT_FOUND = "picked, but Google said not found"
+MAYBE_NOT_PICKED = "not found with the saved sign-in (it can't tell if they were picked)"
+NO_PERMISSION = "no permission"
+OTHER_FAILURE = "failed for another reason"
+LEFT = "left for a later export"
+NOT_GOOGLE_DOCS = {"google-sheet", "google-slides"}
+APPROVALS_UNREADABLE = (
+    "Couldn't read the approvals file next to config.toml, so only the docs listed in "
+    "google_docs were used. Approved docs are fetched once it can be read again."
+)
 # Where a revision's export redirects to, on a signed link. Never sent the token.
 SIGNED_HOST = ".googleusercontent.com"
 
@@ -344,7 +365,8 @@ def fetch_doc(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[s
             if changed_since(modified, last_saved(folder, "export.txt")):
                 files |= history | revision_texts(google, doc_id, revisions)
             save_fetch(data, doc_id, fetch_id, at, ROUTE, files)
-            return NO_CHANGELOG, missing
+            text_saved = export is not None or any(n.startswith("revision-") for n in files)
+            return (NO_CHANGELOG if text_saved else NO_TEXT), missing
         files |= history | {"changelog.json": changelog}
     save_fetch(data, doc_id, fetch_id, at, ROUTE, files)
     return (NEW if changed else UNCHANGED), missing
@@ -367,22 +389,71 @@ def revision_texts(google: Google, doc_id: str, revisions: list[dict]) -> dict[s
     return found
 
 
-def to_fetch(config: Config) -> tuple[list[tuple[str, str]], bool]:
-    """Each doc to fetch, with how the report names it, and whether the approvals file could
-    be read. Listed docs come first, named by their place in `google_docs` ("Entry 2"). Then
-    the Google files approved at review that aren't listed, named by their letter in
-    `consent withdraw` ("Approved item c"), so a report never needs a doc's ID or title."""
+class Wanted(NamedTuple):
+    """What's listed or approved right now."""
+
+    docs: list[tuple[str, str]]  # each doc to fetch, with how the report names it
+    approvals_read: bool  # whether the approvals file could be read
+    not_docs: frozenset[str]  # approved files known not to be Google Docs, left out
+
+
+def to_fetch(config: Config) -> Wanted:
+    """Each doc to fetch, with how the report names it. Listed docs come first, named by
+    their place in `google_docs` ("Entry 2"). Then the Google files approved at review that
+    aren't listed, named by their letter in `consent withdraw` ("Approved item c"), so a
+    report never needs a doc's ID or title. Left out: an approved file the reference log
+    knows is a Sheet or Slides file. One of unknown type stays in, and so does every one if
+    the log can't be read."""
     docs = [(doc_id, f"Entry {n}") for n, doc_id in enumerate(config.google_docs, start=1)]
     decisions = approvals.read_decisions(approvals.approvals_file(config))
     if decisions is None:
-        return docs, False
+        return Wanted(docs, False, frozenset())
     listed = set(config.google_docs)
+    log = references.load(references.log_dir(config.data_dir) / "references.jsonl") or {}
+    not_docs = set()
     keys = approvals.approved_keys(decisions)
     for letter, key in zip(approvals.letters(len(keys)), keys, strict=True):
         doc_id = key.removeprefix(approvals.GOOGLE_PREFIX)
-        if key.startswith(approvals.GOOGLE_PREFIX) and doc_id not in listed:
+        if not key.startswith(approvals.GOOGLE_PREFIX) or doc_id in listed:
+            continue
+        if log.get(key, {}).get("type") in NOT_GOOGLE_DOCS:
+            not_docs.add(doc_id)
+        else:
             docs.append((doc_id, f"Approved item {letter}"))
-    return docs, True
+    return Wanted(docs, True, frozenset(not_docs))
+
+
+def last_read(data: Path, doc_id: str) -> datetime | None:
+    """When this doc was last fetched, not counting fetches that only say it couldn't be
+    read. None if it never was."""
+    fetches, _, _ = read_fetches(document_dir(data, google_doc.SOURCE, doc_id))
+    read = [exact(f.fetched_at) for f in fetches if "access.json" not in f.files]
+    return max(read, default=None)
+
+
+def first_docs(data: Path, docs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The docs for one sign-in and fetch: all of them, up to LIMIT. With more, the ones
+    never read come first, as listed, then the ones read longest ago, so each gets a turn."""
+    limit = google_signin.LIMIT
+    if len(docs) <= limit:
+        return docs
+    never = datetime.min.replace(tzinfo=UTC)
+    return sorted(docs, key=lambda doc: last_read(data, doc[0]) or never)[:limit]
+
+
+def result_of(outcome: str, picked: bool | None) -> str:
+    """What became of a doc, from what this fetch found (#167). `picked` is None when there
+    was no sign-in this time: then nobody knows if it was picked, so it isn't guessed.
+    Google may answer "not found" or "no access" for a doc that wasn't picked."""
+    if outcome in (NEW, UNCHANGED, NO_CHANGELOG):
+        return READ
+    if outcome in (NOT_FOUND, NO_ACCESS) and picked is False:
+        return NOT_PICKED
+    if outcome == NOT_FOUND:
+        return MAYBE_NOT_PICKED if picked is None else PICKED_NOT_FOUND
+    if outcome == NO_ACCESS:
+        return NO_PERMISSION
+    return NOT_A_DOC if outcome in (NOT_A_DOC, A_FOLDER) else OTHER_FAILURE
 
 
 def collect(
@@ -391,87 +462,119 @@ def collect(
     token: str | None = None,
     pause: Callable = time.sleep,
     now: datetime | None = None,
+    only: Iterable[str] | None = None,
+    outcomes: dict[str, str] | None = None,
+    picked: Callable[[str], bool | None] = lambda doc_id: None,
 ) -> str:
-    """Fetch every listed or approved doc, then build. Returns the report: counts, and each
-    doc's place in the list or letter at review."""
-    docs, approvals_read = to_fetch(config)
-    unreadable = (
-        []
-        if approvals_read
-        else [
-            "Couldn't read the approvals file next to config.toml, so only the docs listed in "
-            "google_docs were fetched. Approved docs are fetched once it can be read again."
-        ]
-    )
-    if not docs:
+    """Fetch the listed or approved docs, then build. Returns the report: counts, and each
+    doc's place in the list or letter at review. `only`: fetch just these of them, when the
+    caller has already kept to the limit. `outcomes`: gets what happened to each doc, by ID,
+    as it happens, so what was read is still known if the sign-in stops working partway.
+    `picked`: whether a doc was picked, if there was a sign-in this time."""
+    wanted = to_fetch(config)
+    problems = [] if wanted.approvals_read else [APPROVALS_UNREADABLE]
+    if wanted.not_docs:
+        problems.append(
+            f"{len(wanted.not_docs)} approved file(s) left out: {NOT_A_DOC} (a Sheet or "
+            "Slides file)."
+        )
+    if not wanted.docs:
         return "\n".join(
             [
                 f"No docs are listed under google_docs in {config.path} or approved at review, "
                 "so nothing was fetched.",
-                *unreadable,
+                *problems,
             ]
         )
-    google = Google(token or google_signin.access_token(), opener, pause)
-    now = now or datetime.now(UTC)
-    outcomes: Counter = Counter()
-    problems = list(unreadable)
-    for number, (doc_id, name) in enumerate(docs, start=1):
-        if token is None and number > 1:
-            # An access token lasts an hour, and a run can take longer, so each doc gets the
-            # saved one, refreshed if it has run out.
-            google.token = google_signin.access_token()
-        try:
-            outcome, missing = fetch_doc(google, config.data_dir, doc_id, now)
-        except FetchError as e:
-            if e.status == 401:  # the sign-in itself, so every other doc would fail too
-                raise google_signin.SignInError(
-                    f"Google didn't accept the sign-in. {google_signin.SIGN_IN_AGAIN}"
-                ) from None
-            outcomes["failed"] += 1
-            problems.append(f"{name}: {e} Nothing was saved for it. Run this again.")
-            continue
-        except (GoogleDocError, DocumentError, OSError):
-            # An OSError's message can hold a path, and so the doc's ID, so it isn't shown.
-            outcomes["failed"] += 1
-            problems.append(f"{name}: it couldn't be saved.")
-            continue
-        except (KeyError, TypeError, AttributeError, ValueError):
-            # Google answered in a shape this doesn't expect. The other docs still go ahead.
-            outcomes["failed"] += 1
-            problems.append(
-                f"{name}: Google's answer wasn't in the shape expected. Nothing was saved for it."
-            )
-            continue
-        outcomes[outcome] += 1
-        if missing:
-            problems.append(
-                f"{name}: its {', '.join(missing)} couldn't be fetched, so the rest "
-                "was saved without it."
-            )
-        if outcome == NO_CHANGELOG:
-            problems.append(
-                f"{name}: {outcome}, so it has no suggestions yet. What could be "
-                "fetched was saved, and the changelog is tried again on the next run."
-            )
-        elif outcome not in (NEW, UNCHANGED) and number <= len(config.google_docs):
-            problems.append(f"{name}: {outcome}. If it's yours to share, pick it at sign-in.")
-        elif outcome not in (NEW, UNCHANGED):
-            # An approved item may be a Sheet or Slides file, which the Picker never shows.
-            problems.append(
-                f"{name}: {outcome}. If it's a Google Doc and yours to share, pick it at "
-                "sign-in. Other Google files aren't fetched."
-            )
-    done = (NEW, UNCHANGED, NO_CHANGELOG, "failed")
+    if only is None:
+        docs = first_docs(config.data_dir, wanted.docs)
+        if left := len(wanted.docs) - len(docs):
+            problems.append(f"{left} doc(s) left for a later run: {len(docs)} at most each time.")
+    else:
+        chosen = set(only)
+        docs = [doc for doc in wanted.docs if doc[0] in chosen]
+        if not docs:
+            return "None of these docs are listed or approved now, so nothing was fetched."
+    outcomes = {} if outcomes is None else outcomes
+    listed = set(config.google_docs)
+    counts: Counter = Counter()
+    try:
+        google = Google(token or google_signin.access_token(), opener, pause)
+        now = now or datetime.now(UTC)
+        for number, (doc_id, name) in enumerate(docs, start=1):
+            if token is None and number > 1:
+                # An access token lasts an hour, and a run can take longer, so each doc gets
+                # the saved one, refreshed if it has run out.
+                google.token = google_signin.access_token()
+            outcome, found = fetch_one(google, config.data_dir, doc_id, now)
+            outcomes[doc_id] = outcome
+            counts[outcome] += 1
+            problems += [f"{name}: {problem}" for problem in found]
+            if result := unread(outcome, picked(doc_id), doc_id in listed):
+                problems.append(f"{name}: {result}")
+    except google_signin.SignInError:
+        if counts:  # what was read before the sign-in stopped working is still built
+            build_report(config)
+        raise
+    in_list = sum(doc_id in listed for doc_id, _ in docs)
+    failed = counts[FAILED] + counts[NO_TEXT]
+    done = sum(counts[k] for k in (NEW, UNCHANGED, NO_CHANGELOG)) + failed
     report = [
-        f"{len(docs)} doc(s) to fetch ({len(config.google_docs)} listed, "
-        f"{len(docs) - len(config.google_docs)} approved at review): "
-        f"{outcomes[NEW]} with new history, "
-        f"{outcomes[UNCHANGED]} unchanged, {outcomes[NO_CHANGELOG]} without a whole changelog, "
-        f"{outcomes['failed']} failed, "
-        f"{sum(n for k, n in outcomes.items() if k not in done)} couldn't be read.",
+        f"{len(docs)} doc(s) to fetch ({in_list} listed, {len(docs) - in_list} approved at "
+        f"review): {counts[NEW]} with new history, {counts[UNCHANGED]} unchanged, "
+        f"{counts[NO_CHANGELOG]} without a whole changelog, {failed} failed, "
+        f"{counts.total() - done} couldn't be read.",
         *problems,
     ]
     return "\n".join([*report, build_report(config)])
+
+
+def fetch_one(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[str, list[str]]:
+    """fetch_doc(), where one doc's failure is an outcome too, so the others still go ahead.
+    Returns the outcome and what to say about it, with no ID. Only a sign-in Google no longer
+    accepts stops the run."""
+    try:
+        outcome, missing = fetch_doc(google, data, doc_id, now)
+    except FetchError as e:
+        if e.status == 401:  # the sign-in itself, so every other doc would fail too
+            raise google_signin.SignInError(
+                f"Google didn't accept the sign-in. {google_signin.SIGN_IN_AGAIN}"
+            ) from None
+        return FAILED, [f"{e} Nothing was saved for it. Run this again."]
+    except (GoogleDocError, DocumentError, OSError):
+        # An OSError's message can hold a path, and so the doc's ID, so it isn't shown.
+        return FAILED, ["it couldn't be saved."]
+    except (KeyError, TypeError, AttributeError, ValueError):
+        # Google answered in a shape this doesn't expect.
+        return FAILED, ["Google's answer wasn't in the shape expected. Nothing was saved for it."]
+    said = []
+    if missing:
+        parts = ", ".join(missing)
+        said.append(f"its {parts} couldn't be fetched, so the rest was saved without it.")
+    if outcome == NO_CHANGELOG:
+        said.append(
+            f"{outcome}, so it has no suggestions yet. What could be fetched was saved, and "
+            "the changelog is tried again on the next run."
+        )
+    elif outcome == NO_TEXT:
+        said.append(f"{outcome}, so it doesn't count as read. It's tried again on the next run.")
+    return outcome, said
+
+
+def unread(outcome: str, picked: bool | None, listed: bool) -> str | None:
+    """What the report says about a doc Google didn't give, or None."""
+    if outcome not in (NO_ACCESS, NOT_FOUND, NOT_A_DOC, A_FOLDER):
+        return None
+    if picked is not None:
+        return f"{result_of(outcome, picked)}."
+    if listed:
+        return f"{outcome}. If it's yours to share, pick it at sign-in."
+    # An approved item of unknown type may be a Sheet or Slides file, which the Picker
+    # never shows.
+    return (
+        f"{outcome}. If it's a Google Doc and yours to share, pick it at sign-in. Other Google "
+        "files aren't fetched."
+    )
 
 
 def build_report(config: Config) -> str:

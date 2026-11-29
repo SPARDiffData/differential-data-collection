@@ -19,6 +19,7 @@ from diffdata.collect.google_doc import read_fetches
 from diffdata.collect.google_fetch import A_FOLDER, NO_ACCESS, NOT_A_DOC, NOT_FOUND, FetchError
 from diffdata.common.config import Config
 from diffdata.common.documents import document_dir, documents_dir
+from diffdata.discover import references
 
 DOC = "FAKE-DOC-00000000000001"
 OTHER = "FAKE-DOC-00000000000002"
@@ -811,3 +812,190 @@ def test_a_saved_fetch_reads_back_in_the_reader(tmp_path):
     run(tmp_path, fake())
     counts = google_doc.build(tmp_path)
     assert counts["docs"] == 1 and counts["failed"] == 0 and counts["replay warnings"] == 0
+
+
+# #167: one filtered sign-in, with a result for each doc
+
+
+def log_types(tmp_path, **types) -> None:
+    """A made-up reference log, giving each file ID a type."""
+    place = dict.fromkeys(references.PLACE_FIELDS) | {
+        "place": "message:C00000001:1.0",
+        "at": "2026-10-01T09:00:00Z",
+        "via": ["link"],
+        "latest": True,
+    }
+    rows = [
+        dict.fromkeys(references.SOURCE_FIELDS)
+        | {"key": f"google:{doc}", "type": kind, "places": [place]}
+        for doc, kind in types.items()
+    ]
+    path = references.log_dir(tmp_path) / "references.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+SHEET, SLIDES = "FAKE-SHEET-0000000000001", "FAKE-SLIDES-000000000001"
+
+
+@pytest.mark.parametrize(
+    "doc, kind", [(SHEET, "google-sheet"), (SLIDES, "google-slides")], ids=["Sheet", "Slides"]
+)
+def test_a_known_sheet_or_slides_file_is_left_out_and_said(tmp_path, doc, kind):
+    google = fake()
+    decide(tmp_path, (f"google:{DOC}", "approved"), (f"google:{doc}", "approved"))
+    log_types(tmp_path, **{DOC: "google-doc", doc: kind})
+    wanted = google_fetch.to_fetch(config_for(tmp_path))
+    assert [d for d, _ in wanted.docs] == [DOC] and wanted.not_docs == {doc}
+    report = fetch_all(tmp_path, google)
+    assert not any(doc in url for url in google.urls())
+    assert "1 approved file(s) left out: not a Google Doc" in report and doc not in report
+
+
+def test_a_file_of_unknown_type_is_still_fetched(tmp_path):
+    decide(tmp_path, (f"google:{DOC}", "approved"), (f"google:{OTHER}", "approved"))
+    log_types(tmp_path, **{DOC: "google-file"})  # OTHER isn't in the log at all
+    wanted = google_fetch.to_fetch(config_for(tmp_path))
+    assert {d for d, _ in wanted.docs} == {DOC, OTHER} and not wanted.not_docs
+
+
+def test_a_log_that_cant_be_read_leaves_nothing_out(tmp_path):
+    decide(tmp_path, (f"google:{SHEET}", "approved"))
+    log_types(tmp_path, **{SHEET: "google-sheet"})
+    path = references.log_dir(tmp_path) / "references.jsonl"
+    path.write_text(path.read_text("utf-8") + "not JSON\n", encoding="utf-8")
+    wanted = google_fetch.to_fetch(config_for(tmp_path))
+    assert [d for d, _ in wanted.docs] == [SHEET] and not wanted.not_docs
+
+
+def test_a_listed_doc_stays_whatever_the_log_says(tmp_path):
+    decide(tmp_path, (f"google:{SHEET}", "approved"))
+    log_types(tmp_path, **{SHEET: "google-sheet"})
+    wanted = google_fetch.to_fetch(config_for(tmp_path, SHEET))
+    assert wanted.docs == [(SHEET, "Entry 1")] and not wanted.not_docs
+
+
+def test_a_left_out_file_keeps_its_letter_in_withdraw(tmp_path):
+    later = "FAKE-T-00000000000000001"
+    decide(tmp_path, (f"google:{SHEET}", "approved"), (f"google:{later}", "approved"))
+    log_types(tmp_path, **{SHEET: "google-sheet"})
+    assert google_fetch.to_fetch(config_for(tmp_path)).docs == [(later, "Approved item b")]
+
+
+def many(count: int) -> list[tuple[str, str]]:
+    return [(f"FAKE-DOC-{n:020}", f"Entry {n}") for n in range(1, count + 1)]
+
+
+def save_read(tmp_path, doc: str, day: int, **files) -> None:
+    at = f"2026-10-{day:02}T09:00:00Z"
+    files = files or {"export.txt": TEXT}
+    files = {name.replace("_json", ".json"): text for name, text in files.items()}
+    google_doc.save_fetch(tmp_path, doc, f"202610{day:02}T090000Z", at, "google-login", files)
+
+
+def test_exactly_100_docs_are_all_chosen_as_listed(tmp_path):
+    docs = many(100)
+    save_read(tmp_path, docs[0][0], 1)
+    assert google_fetch.first_docs(tmp_path, docs) == docs
+
+
+def test_with_101_docs_the_never_read_come_first_then_the_ones_read_longest_ago(tmp_path):
+    docs = many(101)
+    assert google_fetch.first_docs(tmp_path, docs) == docs[:100]  # none read yet
+    save_read(tmp_path, docs[0][0], 1)
+    assert google_fetch.first_docs(tmp_path, docs) == docs[1:]
+    save_read(tmp_path, docs[1][0], 2)
+    chosen = google_fetch.first_docs(tmp_path, docs)
+    assert chosen == [*docs[2:], docs[0]]  # docs[1] was read more recently
+    # A fetch that only says why a doc couldn't be read doesn't count as reading it.
+    save_read(tmp_path, docs[2][0], 3, access_json='{"reason": "not found"}')
+    assert google_fetch.first_docs(tmp_path, docs) == chosen
+
+
+def test_the_hand_run_fetch_keeps_to_100_and_says_what_is_left(tmp_path):
+    google = FakeGoogle()
+    docs = [doc for doc, _ in many(101)]
+    report = run(tmp_path, google, *docs)
+    assert len(google.requests) == 100 and not any(docs[-1] in url for url in google.urls())
+    assert "100 doc(s) to fetch" in report
+    assert "1 doc(s) left for a later run: 100 at most" in report
+    google.requests.clear()
+    report = run(tmp_path, google, *docs[:100], now=LATER)
+    assert len(google.requests) == 100 and "left for a later run" not in report
+
+
+def test_only_the_docs_asked_for_that_are_still_approved_are_fetched(tmp_path):
+    # Must-refuse 2: an ID from anywhere else, such as Google's answer, gets no request.
+    google = fake()
+    google.docs[OTHER] = google.docs[UNLISTED] = google.doc()
+    config, outcomes = config_for(tmp_path, DOC, OTHER), {}
+
+    def collect(only):
+        return google_fetch.collect(
+            config, google, TOKEN, lambda _: None, WHEN, only=only, outcomes=outcomes
+        )
+
+    collect([DOC, UNLISTED])
+    assert outcomes == {DOC: google_fetch.NEW}
+    assert all(DOC in url for url in google.urls())
+    google.requests.clear()
+    assert "None of these docs" in collect([UNLISTED]) and google.requests == []
+
+
+@pytest.mark.parametrize(
+    "outcome, picked, result",
+    [
+        (google_fetch.NEW, False, "read"),  # an earlier pick can still count
+        (google_fetch.UNCHANGED, None, "read"),
+        (google_fetch.NO_CHANGELOG, True, "read"),
+        (NOT_FOUND, False, "not picked at sign-in"),
+        (NOT_FOUND, True, "picked, but Google said not found"),
+        (NOT_FOUND, None, google_fetch.MAYBE_NOT_PICKED),
+        (NO_ACCESS, False, "not picked at sign-in"),
+        (NO_ACCESS, True, "no permission"),
+        (NO_ACCESS, None, "no permission"),
+        (NOT_A_DOC, True, "not a Google Doc"),
+        (A_FOLDER, None, "not a Google Doc"),
+        (google_fetch.FAILED, False, "failed for another reason"),
+        (google_fetch.NO_TEXT, True, "failed for another reason"),
+    ],
+)
+def test_each_result_says_only_what_is_known(outcome, picked, result):
+    assert google_fetch.result_of(outcome, picked) == result
+
+
+def test_after_a_sign_in_the_report_says_if_a_doc_was_picked(tmp_path):
+    report = google_fetch.collect(
+        config_for(tmp_path, DOC, OTHER),
+        FakeGoogle(),
+        TOKEN,
+        now=WHEN,
+        picked=lambda doc: doc == DOC,
+    )
+    assert "Entry 1: picked, but Google said not found." in report
+    assert "Entry 2: not picked at sign-in." in report
+    assert "pick it at sign-in" not in report
+
+
+def test_must_refuse_167_6_a_fetch_with_no_text_doesnt_count_as_read(tmp_path):
+    google = fake()
+    google.fail |= {"/export": [403], "/revisions?": [403]}
+    outcomes = {}
+    report = google_fetch.collect(
+        config_for(tmp_path, DOC), google, TOKEN, now=WHEN, outcomes=outcomes
+    )
+    assert outcomes == {DOC: google_fetch.NO_TEXT}
+    assert "1 failed" in report and "0 without a whole changelog" in report
+    assert "so it doesn't count as read" in report
+
+
+def test_what_was_read_before_the_sign_in_stopped_working_is_kept_and_built(tmp_path):
+    google = fake()
+    google.fail[f"files/{OTHER}"] = [401]
+    outcomes = {}
+    with pytest.raises(google_signin.SignInError):
+        google_fetch.collect(
+            config_for(tmp_path, DOC, OTHER), google, TOKEN, now=WHEN, outcomes=outcomes
+        )
+    assert outcomes == {DOC: google_fetch.NEW}
+    assert list((documents_dir(tmp_path) / "current").glob(f"*{DOC}.md"))

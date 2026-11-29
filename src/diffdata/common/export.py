@@ -5,13 +5,15 @@ It runs in the producer's own terminal, in this order:
      can be fetched. Nothing is read from Slack before these pass.
   2  starts Claude Code with `/slack-export test`, then, after a y, with `/slack-export`
   3  starts the consent review (consent/review.py) by itself
-  4  more rounds by themselves: `/slack-export` again for newly approved canvases, and the
-     Google sign-in and fetch for the docs listed or approved, each followed by the review.
-     It stops when nothing new waits, after 3 rounds, or when the producer types stop, and
-     goes on to the scrub with what's collected and approved so far (#165). Without a Google
-     client in ~/.diffdata/, or when the sign-in or fetch fails, the docs aren't fetched on
-     this export: it says so, counts them as not fetched, and goes on. A doc with no fetch
-     saved has no clean copy, so the scrub and the push never see it
+  4  more rounds by themselves: `/slack-export` again for newly approved canvases, then the
+     review. They stop when no new canvas waits, after 3 rounds, or when the producer types
+     stop. Then one Google step for every doc listed or approved (#167): one sign-in, whose
+     picker shows only those docs, and the fetch; then, if some weren't picked, one offer to
+     sign in again. It ends with how many docs had each result. The last round doesn't skip
+     it, but stop does: no more canvases, sign-in or fetch, and the scrub comes next, with
+     what's collected and approved so far (#165). Without a Google client in ~/.diffdata/, or
+     when the sign-in or fetch fails, it says so and goes on. A doc with no clean copy saved
+     is never scrubbed or pushed
   5  rebuilds if the opt-out list changed since the build, then scrubs
   6  asks for a typed `push` once the producer has read the copies, and pushes this scrub only
   7  runs clean-history, after the Claude Code it started has ended
@@ -70,7 +72,9 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -132,6 +136,20 @@ NO_GOOGLE_CLIENT = (
 GOOGLE_FAILED = (
     "The Google sign-in or fetch didn't work, so the export goes on without the docs it "
     "didn't fetch. They're fetched on a later export."
+)
+NOT_TRIED = "not asked for on this export"
+NONE_LEFT = "None of these docs are listed or approved any more, so no sign-in was opened."
+# How the last lines list the results, in this order.
+RESULTS = (
+    google_fetch.READ,
+    google_fetch.NOT_PICKED,
+    google_fetch.PICKED_NOT_FOUND,
+    google_fetch.MAYBE_NOT_PICKED,
+    google_fetch.NO_PERMISSION,
+    google_fetch.NOT_A_DOC,
+    google_fetch.OTHER_FAILURE,
+    google_fetch.LEFT,
+    NOT_TRIED,
 )
 NOT_A_TERMINAL = (
     "run `uv run diffdata export` yourself, in your own terminal, with Claude Code closed. "
@@ -633,90 +651,217 @@ def google_client_missing() -> str | None:
     return None
 
 
-def fetch_google(config, docs: set[str], new_docs: set[str], say: Say) -> None:
-    """The Google sign-in, when a doc hasn't been fetched before, and the fetch. A sign-in or
-    fetch that fails is said, and the export goes on (#165): only a doc that was fetched is
-    saved, so only it reaches the scrub."""
-    data = config.data_dir
-    sign_in = "Google's sign-in opens in your browser: pick the docs to share."
+@dataclass
+class GoogleStep:
+    """What happened to each doc in this export's Google step, in memory only (#167)."""
+
+    chosen: list[str] = field(default_factory=list, repr=False)  # the docs for this export
+    shown: set[str] = field(default_factory=set, repr=False)  # in a finished sign-in's picker
+    picked: set[str] = field(default_factory=set, repr=False)  # in any of those sign-ins
+    outcomes: dict[str, str] = field(default_factory=dict, repr=False)
+
+    def was_picked(self, doc: str) -> bool | None:
+        """None when no sign-in this time showed the doc, so nobody knows."""
+        return doc in self.picked if doc in self.shown else None
+
+    def result(self, doc: str) -> str | None:
+        """What became of a doc, or None if it wasn't asked for."""
+        outcome = self.outcomes.get(doc)
+        return google_fetch.result_of(outcome, self.was_picked(doc)) if outcome else None
+
+    def unread(self, docs: list[str]) -> list[str]:
+        return [doc for doc in docs if self.result(doc) != google_fetch.READ]
+
+    def now(self) -> tuple:
+        """config.toml, and the chosen docs it lists or the approvals file approves, both
+        read again now, so a doc withdrawn since isn't shown or asked for (must-refuse 1)."""
+        config = load_config()
+        wanted = {doc for doc, _ in google_fetch.to_fetch(config).docs}
+        return config, [doc for doc in self.chosen if doc in wanted]
+
+    def choose(self) -> None:
+        config = load_config()
+        docs = google_fetch.first_docs(config.data_dir, google_fetch.to_fetch(config).docs)
+        self.chosen = [doc for doc, _ in docs]
+
+    def sign_in(self, need: list[str], say: Say) -> tuple[list[str], frozenset[str]] | None:
+        """One sign-in, showing every chosen doc still listed or approved now. Not opened
+        when none of `need` is. Returns the docs shown and those picked."""
+        _, docs = self.now()
+        if not set(need) & set(docs):
+            say(NONE_LEFT)
+            return None
+        signed = google_signin.sign_in(docs)
+        self.shown |= set(docs)
+        self.picked |= signed.picked
+        say(signed.report)
+        return docs, signed.picked
+
+    def fetch(self, docs, say: Say) -> None:
+        """Fetch these docs, and no others. collect() also checks each is still approved.
+        Until it gets to a doc, the doc counts as failed: an answer from before the newest
+        sign-in must not be put down to it."""
+        self.outcomes |= dict.fromkeys(docs, google_fetch.FAILED)
+        config = load_config()
+        say(google_fetch.collect(config, only=docs, outcomes=self.outcomes, picked=self.was_picked))
+
+
+def keep_going(step: Callable[[], object], say: Say) -> None:
+    """Run part of the Google step. If it fails, that's said, and the export goes on (#165).
+    What was already read stays read."""
     try:
-        got = references.google_docs_fetched(data)[0]
-        if any(f"google:{doc}" not in got for doc in new_docs):
-            say(sign_in)
-            say(google_signin.sign_in(listed=sorted(docs)))
-        try:
-            say(google_fetch.collect(config))
-        except google_signin.SignInError:  # the saved sign-in is gone or ran out: once more
-            say(sign_in)
-            say(google_signin.sign_in(listed=sorted(docs)))
-            say(google_fetch.collect(config))
-    except google_signin.SignInError as e:  # its message never holds the token
+        step()
+    except google_signin.SignInError as e:  # its message never holds the token or an ID
         say(f"{e}\n{GOOGLE_FAILED}")
-    except (google_fetch.FetchError, OSError) as e:
+    except Exception as e:
         # Its message could hold a path, and so a doc's ID, so only its type is shown.
         say(f"The Google step stopped on {type(e).__name__}.\n{GOOGLE_FAILED}")
 
 
-def not_fetched(data: Path, docs: set[str]) -> set[str]:
-    """Those of these docs with no saved fetch that holds the doc: read from the files."""
-    got = references.google_docs_fetched(data)[0]
-    return {doc for doc in docs if f"google:{doc}" not in got}
+def fetch_google(step: GoogleStep, say: Say) -> None:
+    """The fetch, after a sign-in if the newest fetch of any doc doesn't hold it. If Google
+    refuses the sign-in, one new sign-in, and only the docs not read yet are asked for
+    again: the new one may not reach those the first one read."""
+    config, docs = step.now()
+    if not docs:
+        say(NONE_LEFT)
+        return
+    got = references.google_docs_fetched(config.data_dir)[0]
+    new = [doc for doc in docs if f"google:{doc}" not in got]
+    if new:
+        signed = step.sign_in(new, say)
+        if signed is None:
+            return
+        docs = signed[0]
+    try:
+        step.fetch(docs, say)
+    except google_signin.SignInError:  # the saved sign-in is gone or ran out: once more
+        signed = step.sign_in(step.unread(docs), say)
+        if signed is not None:
+            step.fetch(step.unread(signed[0]), say)
 
 
-def rounds(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> None:
-    """Steps 3 and 4: the review, then what it approved, up to ROUNDS times. `stop` ends the
-    rounds, not the export: the scrub comes next, with what's collected and approved so far.
-    Then it says how many Google Docs weren't fetched on this export (#165)."""
-    passed = collect_rounds(config, claude, command, ask, say)
-    if count := len(not_fetched(config.data_dir, passed)):
+def offer_retry(step: GoogleStep, ask: Ask, say: Say) -> None:
+    """Once, if the picker showed docs that weren't picked and so weren't read, offer one
+    more sign-in (#167). Only those docs picked this time are fetched. Nothing else is asked
+    for again: the new sign-in may not reach a doc read earlier in this export, and saving
+    "not found" would hide that it was read."""
+    missed = [doc for doc in step.now()[1] if step.result(doc) == google_fetch.NOT_PICKED]
+    if not missed:
+        return
+    question = (
+        f"{len(missed)} approved or listed doc(s) weren't picked. Sign in again to pick "
+        "them? [y/N] "
+    )
+    if fresh(ask, question) not in ("y", "yes"):
+        return
+    say("Select every doc again, also the ones you picked before, so later exports can read them.")
+    signed = step.sign_in(missed, say)
+    if signed is not None and (found := set(missed) & signed[1]):
+        step.fetch(found, say)
+
+
+def collect_docs(ask: Ask, say: Say) -> GoogleStep:
+    """The one Google step, after the canvas rounds. Returns what happened to each doc."""
+    step = GoogleStep()
+    step.choose()
+    if not step.chosen:
+        return step
+    if (why := google_client_missing()) is not None:
+        say(why)
+        return step
+    answer = fresh(
+        ask,
+        f"Next: fetch {len(step.chosen)} Google Doc(s), with Google's sign-in if it's needed. "
+        "Press Enter to go on, or type stop: ",
+    )
+    if answer == "stop":
+        say("No Google sign-in or fetch. Next: the scrub, with what's collected so far.")
+        return step
+    keep_going(lambda: fetch_google(step, say), say)
+    keep_going(lambda: offer_retry(step, ask, say), say)
+    return step
+
+
+def say_results(step: GoogleStep, say: Say) -> None:
+    """How many of the files listed or approved now had each result in this export. For
+    those not read, how many have a copy from an earlier fetch: the clean copies the scrub
+    will use, not the newest fetch, which may only say a doc couldn't be read (#167)."""
+    config = load_config()
+    wanted = google_fetch.to_fetch(config)
+    docs = [doc for doc, _ in wanted.docs]
+    files = {*docs, *wanted.not_docs}
+    if not files:
+        return
+    results = {doc: google_fetch.NOT_A_DOC for doc in wanted.not_docs}
+    for doc in docs:
+        waits = step.chosen and doc not in step.chosen
+        results[doc] = step.result(doc) or (google_fetch.LEFT if waits else NOT_TRIED)
+    counts = Counter(results.values())
+    say(f"Google files listed or approved: {len(files)}. On this export:")
+    for result in RESULTS:
+        if counts[result] or result == google_fetch.READ:
+            say(f"  {result}: {counts[result]}")
+    copies = {
+        source.id
+        for source in scrub_run.sources(config)[0]
+        if source.kind == google_fetch.google_doc.SOURCE
+    }
+    read = {doc for doc, result in results.items() if result == google_fetch.READ}
+    never = {
+        doc for doc in files - read - copies if google_fetch.last_read(config.data_dir, doc) is None
+    }
+    if unread := files - read:
         say(
-            f"Not fetched on this export: {count} Google Doc(s). A doc never fetched isn't "
-            "scrubbed or pushed. They're fetched on a later export."
+            f"Not read on this export: {len(unread)}. Using the copy from an earlier fetch: "
+            f"{len(unread & copies)}. Never fetched, so not scrubbed or pushed: {len(never)}."
+        )
+    if empty := files - copies - never:
+        say(
+            f"Fetched, but with no copy to scrub or push: {len(empty)} (an empty doc, or one "
+            "that couldn't be built)."
         )
 
 
-def collect_rounds(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> set[str]:
-    """The rounds. Returns the docs this export passed over: no Google client, a sign-in or
-    fetch that failed, or a stop or the last round before their fetch. None of them is
-    counted as fetched."""
+def rounds(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> None:
+    """Steps 3 and 4: the review and what it approved. Canvases first, up to ROUNDS times,
+    since reading one can turn up more docs to review. Then one Google step for every doc,
+    unless the producer typed stop. Then what became of each doc, as counts (#167)."""
+    if collect_canvases(config, claude, command, ask, say):
+        step = collect_docs(ask, say)
+    else:
+        step = GoogleStep()  # stop: no sign-in and no fetch (must-refuse 7)
+    say_results(step, say)
+
+
+def collect_canvases(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> bool:
+    """The review, then the canvases it approved, up to ROUNDS times. False if the producer
+    typed stop: nothing more is collected, and the scrub comes next."""
     data = config.data_dir
     tried: set[str] = set()
-    fetched: set[str] = set()
-    passed: set[str] = set()
     for number in range(ROUNDS + 1):
         say("\nThe review:")
         ask_review(config, ask, say)
         canvases = set(approvals.approved_canvases(config) or ())
         canvases -= references.canvases_read(data) | tried
-        docs = {doc for doc, _ in google_fetch.to_fetch(config)[0]}
-        new_docs = docs - fetched - passed
-        if new_docs and (why := google_client_missing()) is not None:
-            say(why)
-            passed |= new_docs
-            new_docs = set()
-        if not canvases and not new_docs:
-            return passed
+        if not canvases:
+            return True
         if number == ROUNDS:
-            say(f"That's {ROUNDS} rounds. Anything still waiting is collected on the next export.")
-            return passed | new_docs
+            say(
+                f"That's {ROUNDS} rounds. Any canvas still waiting is collected on the next export."
+            )
+            return True
         answer = fresh(
             ask,
-            f"Next: collect {len(canvases)} approved canvas(es) and {len(new_docs)} Google "
-            "Doc(s), then review again. Press Enter to go on, or type stop: ",
+            f"Next: collect {len(canvases)} approved canvas(es), then review again. Press "
+            "Enter to go on, or type stop: ",
         )
         if answer == "stop":
             say("No more rounds. Next: the scrub, with what's collected and approved so far.")
-            return passed | new_docs
-        if canvases:
-            nxt = "the Google sign-in and fetch, then the review." if new_docs else "the review."
-            slack(claude, command, False, data, ask, say, nxt)
-            tried |= canvases
-        if new_docs:
-            fetch_google(config, docs, new_docs, say)
-            left = not_fetched(data, new_docs)
-            passed |= left
-            fetched |= docs - left
-    return passed
+            return False
+        slack(claude, command, False, data, ask, say, "the review.")
+        tried |= canvases
+    return True
 
 
 def preflight(say: Say):

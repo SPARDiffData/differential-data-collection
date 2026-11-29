@@ -19,7 +19,7 @@ from diffdata.common import check as producer_check
 from diffdata.common import export as producer_export
 from diffdata.common import history
 from diffdata.common import setup as producer_setup
-from diffdata.common.config import ConfigError, load_config, user_config_file
+from diffdata.common.config import Config, ConfigError, load_config, user_config_file
 from diffdata.common.paths import UnsafeDataDirError
 from diffdata.consent import review
 from diffdata.discover import slack_export, slack_inbox
@@ -184,8 +184,8 @@ def add_collect_sources(collect: argparse.ArgumentParser) -> None:
     docs = sources.add_parser("google-docs", help=docs_help, description=docs_help)
     steps = docs.add_subparsers(dest="step", metavar="<step>")
     sign_in_help = (
-        "Sign in with your Google account and pick the docs to share, in Google's own "
-        "picker. Run it again to pick more."
+        "Sign in with your Google account and pick the docs to share. Google's own picker "
+        "shows only the docs listed in config.toml or approved at review."
     )
     steps.add_parser("sign-in", help=sign_in_help, description=sign_in_help)
     build_help = "Rebuild the fetched docs without fetching anything."
@@ -394,8 +394,7 @@ def run_google_docs_step(args: argparse.Namespace) -> int:
         # First, so an unsafe data folder stops everything before signing in or fetching.
         config = load_config()
         if args.step == "sign-in":
-            docs, _ = google_fetch.to_fetch(config)
-            report = google_signin.sign_in(listed=[doc_id for doc_id, _ in docs])
+            report = google_docs_sign_in(config)
         elif args.step == "build":
             report = google_fetch.build_report(config)
         else:
@@ -403,8 +402,28 @@ def run_google_docs_step(args: argparse.Namespace) -> int:
     except (ConfigError, UnsafeDataDirError, google_signin.SignInError) as e:
         print(f"diffdata: {e}", file=sys.stderr)
         return 1
+    except Exception as e:
+        # Its message or a traceback could hold a doc's ID, as in a path, so only its type
+        # is shown (#167, must-refuse 3).
+        print(f"diffdata: stopped on an unexpected {type(e).__name__}.", file=sys.stderr)
+        return 1
     print(report)
     return 0
+
+
+def google_docs_sign_in(config: Config) -> str:
+    """The hand-run sign-in, with the export's rules (#167): its picker shows only the docs
+    listed or approved, at most LIMIT of them, and none opens with no docs to show."""
+    wanted = google_fetch.to_fetch(config)
+    docs = google_fetch.first_docs(config.data_dir, wanted.docs)
+    report = [google_signin.sign_in([doc_id for doc_id, _ in docs]).report]
+    if left := len(wanted.docs) - len(docs):
+        report.append(f"{left} doc(s) weren't shown: {len(docs)} at most each time.")
+    if wanted.not_docs:
+        report.append(f"{len(wanted.not_docs)} approved file(s) left out: not a Google Doc.")
+    if not wanted.approvals_read:
+        report.append(google_fetch.APPROVALS_UNREADABLE)
+    return "\n".join(report)
 
 
 def run_scrub() -> int:
