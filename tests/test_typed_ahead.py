@@ -1,7 +1,7 @@
-"""Early typing is dropped before the first `diffdata admin optouts` prompt (#167, must-refuse
-9), with the same code as the export's questions. Each system's way is simulated, so both run
-everywhere, and a real pseudo-terminal runs it where there is one. `gcloud` is a stand-in, and
-every ID is made up."""
+"""Early typing is dropped at the first `diffdata admin optouts` prompt, just after it shows
+(#167, must-refuse 9), with the same code as the export's questions. Each system's way is
+simulated, so both run everywhere, and a real pseudo-terminal runs it where there is one.
+`gcloud` is a stand-in, and every ID is made up."""
 
 import json
 import os
@@ -26,16 +26,35 @@ class FakeTerminalError(Exception):
 
 
 class Screen:
-    """One terminal: what's typed waits in it until it's read or dropped. `then` is typed
-    once the first question shows. `events` is what happened, in order."""
+    """One terminal: what's typed waits in it until it's read or dropped. `just_before` is
+    typed just before the first question shows, and `then` once it's being read. `events` is what
+    happened, in order. It's also the output, where text shows only once it's flushed."""
 
-    def __init__(self, then: str = ""):
+    def __init__(self, then: str = "", just_before: str = ""):
         self.waiting = ""
         self.then = then
+        self.just_before = just_before
         self.events: list[str] = []
+        self.unflushed = ""
+
+    def show(self, text: str) -> None:
+        self.waiting, self.just_before = self.waiting + self.just_before, ""
+        self.events.append(text)
+
+    def write(self, text: str) -> int:
+        self.unflushed += text
+        return len(text)
+
+    def flush(self) -> None:
+        if self.unflushed:
+            self.show(self.unflushed)
+            self.unflushed = ""
 
     def ask(self, question: str) -> str:
-        self.events.append(question)
+        self.flush()  # as input() does
+        if question:
+            self.show(question)
+        self.events.append("read")
         self.waiting, self.then = self.waiting + self.then, ""
         line, end, self.waiting = self.waiting.partition("\n")
         assert end, "it asked again, with nothing typed"
@@ -47,7 +66,7 @@ class Screen:
     def dropped(self) -> None:
         self.events.append("drop")
 
-    def flush(self, stream, queue) -> None:  # macOS and Linux
+    def tcflush(self, stream, queue) -> None:  # macOS and Linux
         assert (stream, queue) == ("the input", "typed, not read")
         self.waiting = ""
         self.dropped()
@@ -70,7 +89,7 @@ def system(request, monkeypatch):
     def use(screen: Screen) -> Screen:
         posix = request.param != "Windows"
         fake = SimpleNamespace(
-            TCIFLUSH="typed, not read", error=FakeTerminalError, tcflush=screen.flush
+            TCIFLUSH="typed, not read", error=FakeTerminalError, tcflush=screen.tcflush
         )
         platform = "linux" if posix else "win32"
         stand_in = SimpleNamespace(platform=platform, stdin="the input")
@@ -79,6 +98,7 @@ def system(request, monkeypatch):
         monkeypatch.setattr(typed_ahead, "sys", stand_in)
         monkeypatch.setitem(sys.modules, "msvcrt", keys)
         monkeypatch.setattr(admin, "WINDOWS", False)
+        monkeypatch.setattr(sys, "stdout", screen)
         return screen
 
     return use
@@ -131,22 +151,30 @@ def test_must_refuse_167_9_nothing_typed_before_the_first_prompt_is_an_answer(sy
     assert not any("UFAKE00009" in event for event in screen.events)
 
 
-def test_must_refuse_167_9_early_typing_is_dropped_then_the_prompt_shows_then_its_read(system):
+def test_must_refuse_167_9_the_prompt_shows_then_early_typing_is_dropped_then_its_read(system):
     screen = system(Screen(then="UFAKE00001\n\n"))
     assert run_optouts(screen, "none\n") is not None
-    before, after = (
-        screen.events[: screen.events.index("drop")],
-        screen.events[screen.events.index("drop") :],
-    )
-    # All the slow work, and the instructions, come first. Then nothing but the prompt.
-    assert [e for e in before if e.startswith("gcloud")] == [
+    start = next(i for i, e in enumerate(screen.events) if e.startswith("Paste the Slack user"))
+    # All the slow work, and the instructions, come first.
+    assert [e for e in screen.events[:start] if e.startswith("gcloud")] == [
         "gcloud managed-folders",
         "gcloud objects",
         "gcloud cat",
     ]
-    assert before[-1].startswith("Paste the Slack user IDs")
-    assert after[:3] == ["drop", "> ", "> "]
+    # The first prompt shows once, and only it drops anything.
+    after = screen.events[start + 1 :]
+    assert after[:5] == ["> ", "drop", "read", "> ", "read"]
+    assert screen.events.count("drop") == 1
     assert after.index("is this right?") < after.index("gcloud cp")
+
+
+@pytest.mark.parametrize("early", EARLY)
+def test_must_refuse_167_9_nothing_typed_just_before_the_prompt_shows_is_an_answer(system, early):
+    screen = system(Screen(then="UFAKE00001\nUFAKE00002\n\n", just_before=early))
+    assert run_optouts(screen) == ["UFAKE00008", "UFAKE00001", "UFAKE00002"]
+    said = "".join(screen.events)
+    assert "That isn't" not in said and "Type the IDs, or none." not in said
+    assert screen.events.count("drop") == 1
 
 
 def test_must_refuse_167_9_an_answer_must_still_be_typed_and_the_list_confirmed(system):
@@ -182,7 +210,7 @@ def test_the_export_drops_early_typing_before_each_question_as_before(system):
     with pytest.raises(AssertionError, match="nothing typed"):
         export.yes(screen.ask, screen.say, "Go on?")  # the "y" was typed before it asked again
     assert screen.events == [
-        "drop", "Go on? [y/n] ", "Please type y or n.", "drop", "Go on? [y/n] ",
+        "drop", "Go on? [y/n] ", "read", "Please type y or n.", "drop", "Go on? [y/n] ", "read",
     ]  # fmt: skip
 
 
@@ -251,10 +279,32 @@ def gcloud(args):
         print("WRITTEN", json.loads(Path(args[2]).read_text())["slack_opted_out"])
     return subprocess.CompletedProcess([], 0, stdout=out, stderr="")
 
+def drop():
+    real_drop()
+    os.write(int(sys.argv[2]), b".")  # not on screen, so the test sees only what a person would
+
+real_drop, admin.drop_typed_ahead = admin.drop_typed_ahead, drop
 admin.optouts = partial(admin.optouts, gcloud=gcloud)
 sys.exit(cli.main(["admin", "optouts", "fake-team", "--bucket", "fake-bucket"]))
 """
 )
+# The same, but the early typing comes just before the first prompt shows, whether print()
+# or input() shows it. Put in place before diffdata is imported, as it keeps `input`.
+AT_THE_PROMPT = """
+import builtins
+
+def wait_first(show):
+    def wrapped(*args, **options):
+        global waited
+        if args[:1] == ("> ",) and not waited:
+            waited = True
+            early_typing()
+        return show(*args, **options)
+    return wrapped
+
+waited = False
+builtins.input, builtins.print = wait_first(input), wait_first(print)
+""" + OPTOUTS.replace("        early_typing()\n", "")
 EXPORT = (
     WAIT
     + """
@@ -274,13 +324,16 @@ class RealTerminal:
 
         self.master, slave = pty.openpty()
         go_read, self.go = os.pipe()
+        self.dropped, dropped_write = os.pipe()
         env = {**os.environ, "HOME": str(home), "PYTHONUNBUFFERED": "1"}
         self.child = subprocess.Popen(
-            [sys.executable, "-c", script, str(go_read)], stdin=slave, stdout=slave, stderr=slave,
-            env=env, cwd=home, pass_fds=(go_read,), start_new_session=True,
+            [sys.executable, "-c", script, str(go_read), str(dropped_write)],
+            stdin=slave, stdout=slave, stderr=slave,
+            env=env, cwd=home, pass_fds=(go_read, dropped_write), start_new_session=True,
         )  # fmt: skip
         os.close(slave)
         os.close(go_read)
+        os.close(dropped_write)
         self.output = ""
 
     def wait_for(self, text: str, start: int = 0) -> int:
@@ -309,12 +362,24 @@ class RealTerminal:
         os.write(self.go, b".")
         return self.wait_for(":TAKEN", start)
 
+    def wait_for_drop(self) -> None:
+        """Wait until the script has dropped what was typed. Typing before that is dropped
+        too, even if the prompt already shows."""
+        assert select.select([self.dropped], [], [], 60)[0], f"no drop in: {self.output}"
+        assert os.read(self.dropped, 1) == b".", f"it ended with no drop in: {self.output}"
+
+    def dropped_again(self) -> bool:
+        """Whether there's been another drop, at any prompt before what the screen shows."""
+        ready = select.select([self.dropped], [], [], 0)[0]
+        return bool(ready and os.read(self.dropped, 1))
+
     def close(self) -> None:
         if self.child.poll() is None:
             self.child.kill()
         self.child.wait(timeout=60)
         os.close(self.master)
         os.close(self.go)
+        os.close(self.dropped)
 
 
 @pytest.fixture
@@ -332,21 +397,42 @@ def real_terminal(tmp_path):
 
 @PTY
 @pytest.mark.parametrize("early", EARLY)
+@pytest.mark.parametrize("script", [OPTOUTS, AT_THE_PROMPT], ids=["busy", "at the prompt"])
 def test_must_refuse_167_9_a_real_terminal_drops_early_typing_and_keeps_a_paste(
-    real_terminal, early
+    real_terminal, script, early
 ):
-    terminal = real_terminal(OPTOUTS)
+    terminal = real_terminal(script)
     start = terminal.type_early(early)
-    start = terminal.wait_for("private log.", start)
-    start = terminal.wait_for("> ", start)
+    if script == OPTOUTS:
+        start = terminal.wait_for("private log.", start)
+    prompt = terminal.wait_for("> ", start)
+    terminal.wait_for_drop()
     terminal.type("UFAKE00001\nUFAKE00002\n\n")
-    start = terminal.wait_for("is this list right? [y/n] ", start)
+    end = terminal.wait_for("is this list right? [y/n] ", prompt)
     assert "WRITTEN" not in terminal.output
+    # One prompt for each line read, so the first one showed only once.
+    assert terminal.output[start:end].count("> ") == 3
+    assert terminal.output[start:prompt] == "\r\n> "
     terminal.type("y\n")
-    terminal.wait_for("The producer's next export fetches it.", start)
+    terminal.wait_for("The producer's next export fetches it.", end)
     assert "WRITTEN ['UFAKE00001', 'UFAKE00002']" in terminal.output
     assert "That isn't a Slack user ID" not in terminal.output
     assert "Type the IDs, or none." not in terminal.output
+    assert not terminal.dropped_again()
+
+
+@PTY
+def test_a_real_terminal_takes_none_after_the_first_prompt_and_shows_it_once(real_terminal):
+    terminal = real_terminal(AT_THE_PROMPT)
+    start = terminal.type_early("UFAKE00009\n")
+    terminal.wait_for("> ", start)
+    terminal.wait_for_drop()
+    terminal.type("none\n")
+    end = terminal.wait_for("is this list right? [y/n] ", start)
+    assert terminal.output[start:end].count("> ") == 1
+    terminal.type("y\n")
+    terminal.wait_for("The producer's next export fetches it.", end)
+    assert "WRITTEN []" in terminal.output
 
 
 @PTY

@@ -47,8 +47,11 @@ google-docs`. Its state:
 A file known to be a Google Sheet or Slides file is never new (#167). One listed, approved,
 withdrawn or skipped keeps that state, so if its type changes, an earlier answer still holds.
 Its reason says why it isn't collected, and references.md shows it as not collected. One
-whose newest saved fetch holds it really is a Doc, so its state is like any Doc's. A Drive
-link's type isn't known, so it can be new. The newest known type decides, at each build.
+that any saved fetch got really is a Doc, so if it's opted in, withdrawn or skipped, its
+state and reason are like any Doc's. Otherwise it's not-collected, which isn't kept like an
+opted-in state, so a skip that couldn't be read still applies once it can. A Drive link's
+type isn't known, so it can be new. At each build, the last link read that names a type
+decides, even if it's older or has been edited out.
 Only new sources are offered for review (consent/review.py).
 
 Under the data folder:
@@ -86,6 +89,8 @@ GOOGLE_TYPES = {
 # NOT_GOOGLE_DOCS, which this module can't import: google_fetch.py reads this log.
 NOT_FETCHED = {"google-sheet", "google-slides"}
 ONLY_DOCS = "only Google Docs are fetched"
+# The files that show a fetch got a Doc: saved only once Google's metadata says it's one.
+DOC_FILE = re.compile(r"metadata\.json|changelog\.json|export\.txt|revision-.+\.txt")
 # Each type's heading in references.md, in the order it lists them.
 GROUPS = {
     CANVAS: "Slack canvases",
@@ -353,6 +358,18 @@ def google_docs_fetched(data: Path) -> tuple[set[str], dict[str, str]]:
     return read, reasons
 
 
+def google_docs_got(data: Path) -> set[str]:
+    """Google Docs by key that any saved fetch got something from, not only the newest. An
+    unfinished fetch, or one with an unreadable fetch.json, doesn't count."""
+    return {
+        f"google:{doc.name}"
+        for doc in (documents_dir(data) / google_doc.SOURCE).glob("*")
+        if doc.is_dir()
+        for fetch in google_doc.read_fetches(doc)[0]
+        if "access.json" not in fetch.files and any(map(DOC_FILE.fullmatch, fetch.files))
+    }
+
+
 def add(log: dict[str, dict], found: Found, place: dict) -> bool:
     """Merge one reference into the log: its source, then its place. True if the source is
     new to the log."""
@@ -380,17 +397,18 @@ def add(log: dict[str, dict], found: Found, place: dict) -> bool:
 
 
 def state(
-    entry: dict, chosen: set[str], read: set[str], decision: str | None, opted_in
+    entry: dict, chosen: set[str], read: set[str], got: set[str], decision: str | None, opted_in
 ) -> tuple[str, str | None]:
     """A source's state, and the reason for one that isn't collected. `chosen`: the keys
-    listed in config.toml or approved. `decision`: its latest one at review, if any.
+    listed in config.toml or approved. `read`: those whose newest fetch holds the source.
+    `got`: the Google Docs any fetch got. `decision`: its latest one at review, if any.
     `opted_in` says whether a place is still opted in. A Sheet or Slides file is never NEW
     (#167): it keeps an earlier answer's state, with the reason beside it."""
     if entry["type"] == ATTACHMENT:
         return NOT_COLLECTED, "attachments are never downloaded"
     if entry["type"] == LINK:
         return NOT_COLLECTED, "ordinary links are logged only"
-    not_a_doc = entry["type"] in NOT_FETCHED and entry["key"] not in read
+    not_a_doc = entry["type"] in NOT_FETCHED and entry["key"] not in got
     reason = ONLY_DOCS if not_a_doc else None
     if entry["key"] in chosen:
         if entry["key"] in read:
@@ -402,8 +420,8 @@ def state(
         return WITHDRAWN, reason
     if decision == approvals.SKIPPED:
         return DECLINED, reason
-    if not_a_doc:
-        return NOT_COLLECTED, reason
+    if entry["type"] in NOT_FETCHED:  # even if it was fetched: its answer may be unreadable
+        return NOT_COLLECTED, ONLY_DOCS
     places = [place for place in entry["places"].values() if opted_in(place)]
     if not places:
         return HISTORY_ONLY, None
@@ -483,6 +501,7 @@ def set_states(
     listed = listed_canvases | {f"google:{doc}" for doc in config.google_docs}
     chosen = listed | {key for key, decision in decisions.items() if decision == approvals.APPROVED}
     docs_read, unreachable = google_docs_fetched(config.data_dir)
+    got = google_docs_got(config.data_dir)
     read_keys = {f"slack-file:{canvas}" for canvas in read} | docs_read
     canvases = {key.removeprefix("slack-file:") for key in chosen if key.startswith("slack-file:")}
 
@@ -497,7 +516,7 @@ def set_states(
         if key.startswith("google:"):
             entry["unreachable"] = unreachable.get(key)
         entry["state"], entry["reason"] = state(
-            entry, chosen, read_keys, decisions.get(key), opted_in
+            entry, chosen, read_keys, got, decisions.get(key), opted_in
         )
         entry["first_seen"] = min(place["at"] for place in entry["places"].values())
 

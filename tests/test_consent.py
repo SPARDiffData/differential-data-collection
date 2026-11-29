@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_google_fetch import TOKEN, FakeGoogle
 
 from diffdata.cli import main
 from diffdata.collect import google_fetch
@@ -20,6 +21,7 @@ from diffdata.common.config import Config
 from diffdata.consent import approvals, review
 from diffdata.discover.slack_export import build, canvases_due
 from diffdata.discover.slack_inbox import begin, check, open_run, save
+from diffdata.scrub import run as scrub_run
 
 CHANNEL = "C00000001"
 PARENT = "1791295200.000100"
@@ -346,7 +348,7 @@ def test_must_refuse_167_8_a_drive_link_found_to_be_a_sheet_or_slides_leaves_the
     assert "FAKE-FILE" not in screen
     assert set(decisions(config)) == {DOC, TEAM_NOTES, TAB}
     assert log(config)[DRIVE]["reason"] == ONLY_DOCS
-    # Linked as a Doc after that, it's offered: the newest known type decides.
+    # Linked as a Doc after that, it's offered: the last link read decides.
     export(LATER + timedelta(days=1), drive_link_as(tmp_path, path, "document"))
     assert [line.split(" · ")[0] for line in items(answer(config, "\n")[1])] == ["a) Google Doc"]
 
@@ -402,6 +404,327 @@ def test_must_refuse_167_8_a_type_found_while_the_list_is_shown_records_nothing(
     assert answer(config, "all\n", meanwhile=a_build_finds_its_type)[0] == 1
     assert "Something changed while the list was shown" in capsys.readouterr().err
     assert not approvals_file(config).exists()
+
+
+# A Doc's ID in a wrong link, which opens it as a Sheet or Slides file. A file counts as a
+# Doc once any saved fetch got it, if it's opted in, withdrawn or skipped. It's never offered.
+WRONG = "FAKE-WRONG-LINK-0000001"
+WRONG_KEY = f"google:{WRONG}"
+WITHDRAWN = "Withdrawn: collected, listed or approved before, but not now."
+NOT_GOT = f"Not collected: {ONLY_DOCS}. Recorded as approved."
+SAVES_NOTHING = "a failed fetch"
+
+
+def cant_reach(reason: str) -> str:
+    return f"Listed in config.toml or approved, but diffdata can't reach it: {reason}."
+
+
+def saved_fetches(config) -> list[Path]:
+    return sorted((config.data_dir / "documents" / "google-doc" / WRONG / "raw").glob("*"))
+
+
+def fetch_each(config, *answers: str):
+    """Fetch WRONG once for each answer from a fake Google, before the log has its link. An
+    answer is "doc", "no access", "not found", SAVES_NOTHING, or another file's mimeType."""
+    for day, said in enumerate(answers):
+        google = FakeGoogle()
+        if said != "not found":
+            kind = google_fetch.GOOGLE_DOC if "/" not in said else said
+            google.docs[WRONG] = google.doc(mimeType=kind)
+        if said == "no access":
+            google.fail[WRONG] = [403]
+        if said == SAVES_NOTHING:
+            google.fail[WRONG] = [500] * google_fetch.ATTEMPTS
+        google_fetch.collect(
+            replace(config, google_docs=(WRONG,)),
+            opener=google,
+            token=TOKEN,
+            pause=lambda _: None,
+            now=T0 + timedelta(days=day),
+        )
+
+
+def linked_as(tmp_path, *paths: str) -> str:
+    """The channel with WRONG linked as each of these kinds of file, in order."""
+    links = [f"<https://docs.google.com/{path}/d/{WRONG}/edit>" for path in paths]
+    return edited(tmp_path, "references_channel.txt", SHEET_LINK, " and ".join(links))
+
+
+def unwrapped(screen: str) -> str:
+    return re.sub(r"\s+", "", screen)
+
+
+def check_wrong_link(config, export, tmp_path, expected, text, path="spreadsheets", settings=None):
+    """Build with a wrong link to WRONG, then check its state, its reason and what
+    references.md says, and that neither review nor the build's count has it."""
+    link = f"{path}/d/{WRONG}"
+    channel = edited(tmp_path, "references_channel.txt", "spreadsheets/d/FAKE-SHEET-0010", link)
+    report = export(LATER, channel, settings)
+    entry = log(config)[WRONG_KEY]
+    assert (entry["state"], entry["reason"]) == expected
+    view = (config.data_dir / "references" / "references.md").read_text(encoding="utf-8")
+    section = next(s for s in view.split("\n### ") if f"`{WRONG_KEY}`" in s)
+    assert section.split("\n")[2] == text
+    assert "4 canvas(es) or Google file(s) are waiting for review." in report
+    _, screen = answer(config, "\n", settings=settings)
+    assert len(items(screen)) == 4 and WRONG not in screen
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+@pytest.mark.parametrize(
+    "answers, expected, text",
+    [
+        (["doc", "not found"], ("unreachable", "not found"), cant_reach("not found")),
+        (["doc", "no access"], ("unreachable", "no access"), cant_reach("no access")),
+        (
+            ["doc", "no access", "not found"],
+            ("unreachable", "not found"),
+            cant_reach("not found"),
+        ),
+        (
+            ["no access", "doc", "not found"],
+            ("unreachable", "not found"),
+            cant_reach("not found"),
+        ),
+        (["not found"], ("approved", ONLY_DOCS), NOT_GOT),
+        (["not found", "doc"], ("collected", None), "Collected."),
+        (["doc", SAVES_NOTHING], ("collected", None), "Collected."),
+        ([SAVES_NOTHING], ("approved", ONLY_DOCS), NOT_GOT),
+    ],
+)
+def test_must_refuse_167_8_a_wrong_link_to_a_doc_never_offers_it(
+    config, export, terminal, tmp_path, path, answers, expected, text
+):
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    fetch_each(config, *answers)
+    check_wrong_link(config, export, tmp_path, expected, text, path)
+
+
+@pytest.mark.parametrize(
+    "kind", ["spreadsheet", "presentation", "folder", "shortcut", "not-google/pdf"]
+)
+def test_a_file_google_says_isnt_a_doc_never_counts_as_one(
+    config, export, terminal, tmp_path, kind
+):
+    fetch_each(config, kind if "/" in kind else f"application/vnd.google-apps.{kind}")
+    [saved] = saved_fetches(config)
+    assert {p.name for p in saved.iterdir()} == {"access.json", "fetch.json"}
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    check_wrong_link(config, export, tmp_path, ("approved", ONLY_DOCS), NOT_GOT)
+
+
+def unfinished(fetch: Path) -> None:
+    (fetch / "fetch.json").unlink()
+
+
+def unreadable(fetch: Path) -> None:
+    (fetch / "fetch.json").write_text("not JSON")
+
+
+def no_proof(fetch: Path) -> None:  # a Sheet can have comments and revisions too
+    for path in fetch.iterdir():
+        if path.name not in ("fetch.json", "comments.json", "revisions.json"):
+            path.unlink()
+
+
+def only_refused(fetch: Path) -> None:  # whatever else is there, it says it got nothing
+    (fetch / "access.json").write_text('{"reason": "no access"}')
+
+
+def damaged_metadata(fetch: Path) -> None:
+    (fetch / "metadata.json").write_bytes(b"\xff")
+
+
+def only(name: str):
+    def keep(fetch: Path) -> None:
+        for path in fetch.iterdir():
+            if path.name not in ("fetch.json", name):
+                path.unlink()
+        (fetch / name).write_text("{}")
+
+    return keep
+
+
+@pytest.mark.parametrize(
+    "change, is_a_doc",
+    [
+        (unfinished, False),
+        (unreadable, False),
+        (no_proof, False),
+        (only_refused, False),
+        (damaged_metadata, True),
+        (only("metadata.json"), True),
+        (only("changelog.json"), True),
+        (only("export.txt"), True),
+        (only("revision-2.txt"), True),
+    ],
+)
+def test_only_a_fetch_that_can_be_read_and_got_the_doc_shows_its_a_doc(
+    config, export, terminal, tmp_path, change, is_a_doc
+):
+    fetch_each(config, "doc", "not found")
+    change(saved_fetches(config)[0])
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    if is_a_doc:
+        expected, text = ("unreachable", "not found"), cant_reach("not found")
+    else:
+        expected, text = ("approved", ONLY_DOCS), NOT_GOT
+    check_wrong_link(config, export, tmp_path, expected, text)
+
+
+def test_a_reason_that_cant_be_read_after_the_doc_was_fetched(config, export, terminal, tmp_path):
+    fetch_each(config, "doc", "not found")
+    (saved_fetches(config)[1] / "access.json").write_bytes(b"\xff")
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    reason = "it couldn't be read"
+    check_wrong_link(config, export, tmp_path, ("unreachable", reason), cant_reach(reason))
+
+
+@pytest.mark.parametrize("newest", ["doc", "not found"])
+def test_must_refuse_167_8_a_fetched_doc_withdrawn_under_a_wrong_link_stays_withdrawn(
+    config, export, terminal, tmp_path, newest
+):
+    fetch_each(config, "doc", newest)
+    approvals.record(approvals_file(config), [(WRONG_KEY, "withdrawn")], "a", T0)
+    check_wrong_link(config, export, tmp_path, ("withdrawn", None), WITHDRAWN)
+
+
+def test_must_refuse_167_8_a_fetched_doc_skipped_under_a_wrong_link_stays_skipped(
+    config, export, terminal, tmp_path
+):
+    fetch_each(config, "doc", "not found")
+    approvals.record(approvals_file(config), [(WRONG_KEY, "skipped")], "none", T0)
+    text = "Declined: skipped at review, so it isn't asked about again."
+    check_wrong_link(config, export, tmp_path, ("declined", None), text)
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+def test_must_refuse_167_8_a_fetched_doc_with_no_answer_isnt_offered_under_a_wrong_link(
+    config, export, terminal, tmp_path, path
+):
+    # Listed when it was fetched, but not now, and the log never had it. An earlier fetch
+    # isn't an answer. If it made this one withdrawn, the log would keep that, over a skip
+    # that couldn't be read at the time (see the test below).
+    fetch_each(config, "doc", "not found")
+    expected, text = ("not-collected", ONLY_DOCS), f"Not collected: {ONLY_DOCS}."
+    check_wrong_link(config, export, tmp_path, expected, text, path)
+    assert WRONG not in {s.id for s in scrub_run.sources(config)[0]}
+    # Once its type is corrected, it's offered, like any Doc with no answer.
+    export(LATER + timedelta(days=1), linked_as(tmp_path, path, "document"))
+    assert (log(config)[WRONG_KEY]["state"], log(config)[WRONG_KEY]["reason"]) == ("new", None)
+    assert WRONG in unwrapped(answer(config, "\n")[1])
+
+
+@pytest.mark.parametrize("saved", ["new", "not-collected", "history-only", "taken-back"])
+def test_must_refuse_167_8_no_saved_state_offers_a_fetched_doc_under_a_wrong_link(
+    config, export, terminal, saved
+):
+    export()
+    folder = config.data_dir / "documents" / "google-doc"
+    fetch_each(config, "doc", "not found")
+    (folder / WRONG).rename(folder / SHEET.removeprefix("google:"))
+    keep_in_log(config, SHEET, state=saved)
+    assert answer(config, "all\n") == (0, "Nothing is waiting for review.\n")
+    build(config)
+    # Not withdrawn, which the log would keep. None of these saved states is opted in.
+    assert (log(config)[SHEET]["state"], log(config)[SHEET]["reason"]) == (
+        "not-collected",
+        ONLY_DOCS,
+    )
+
+
+NOT_YET = ("not-collected", ONLY_DOCS)
+UNREACHABLE = ("unreachable", "not found")
+
+
+# Each state: with the approvals unreadable under a wrong link, then readable again, then
+# with the link corrected. The second and third are main's, and so is the first when the
+# newest fetch holds the Doc. `first` is what a readable build saves before all that. With
+# none, the unreadable build is the first to log the file.
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+@pytest.mark.parametrize(
+    "answers, decision, first, unreadable_state, after",
+    [
+        (["doc", "not found"], "skipped", ("declined", None), NOT_YET, ("declined", None)),
+        (["doc", "not found"], "skipped", None, NOT_YET, ("declined", None)),
+        (["doc", "not found"], "approved", UNREACHABLE, ("withdrawn", None), UNREACHABLE),
+        (["doc", "not found"], "approved", None, NOT_YET, UNREACHABLE),
+        (
+            ["doc", "not found"],
+            "withdrawn",
+            ("withdrawn", None),
+            ("withdrawn", None),
+            ("withdrawn", None),
+        ),
+        (["doc", "not found"], "withdrawn", None, NOT_YET, ("withdrawn", None)),
+        (["doc"], "skipped", None, ("withdrawn", None), ("withdrawn", None)),
+        (["doc"], "approved", ("collected", None), ("withdrawn", None), ("collected", None)),
+        (["doc"], "withdrawn", None, ("withdrawn", None), ("withdrawn", None)),
+    ],
+)
+def test_must_refuse_167_8_an_answer_holds_after_the_approvals_couldnt_be_read(
+    config, export, terminal, tmp_path, path, answers, decision, first, unreadable_state, after
+):
+    fetch_each(config, *answers)
+    file = approvals_file(config)
+    approvals.record(file, [(WRONG_KEY, decision)], "all", T0)
+    good = file.read_bytes()
+    damaged = good + b"not JSON\n"
+
+    def check_state(expected, code, saved):
+        entry = log(config)[WRONG_KEY]
+        assert (entry["state"], entry["reason"]) == expected
+        done, screen = answer(config, "\n")
+        assert done == code and WRONG not in unwrapped(screen)
+        if entry["reason"] == ONLY_DOCS:
+            assert WRONG not in {s.id for s in scrub_run.sources(config)[0]}
+        assert file.read_bytes() == saved
+
+    if first:
+        export(LATER, linked_as(tmp_path, path))
+        check_state(first, 0, good)
+    file.write_bytes(damaged)
+    report = export(LATER + timedelta(days=1), linked_as(tmp_path, path))
+    assert "approvals" in report
+    check_state(unreadable_state, 1, damaged)
+    file.write_bytes(good)
+    build(config)
+    check_state(after, 0, good)
+    export(LATER + timedelta(days=2), linked_as(tmp_path, path, "document"))
+    assert log(config)[WRONG_KEY]["type"] == "google-doc"
+    check_state(after, 0, good)
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+def test_must_refuse_167_8_a_fetched_doc_taken_out_of_config_stays_withdrawn_when_corrected(
+    config, export, terminal, tmp_path, path
+):
+    # Here the log did have it as opted in, so it's withdrawn, as on main.
+    fetch_each(config, "doc", "not found")
+    listed = replace(config, google_docs=(WRONG,))
+    export(LATER, linked_as(tmp_path, path), listed)
+    assert log(config)[WRONG_KEY]["state"] == "unreachable"
+    build(config)  # no longer listed
+    assert (log(config)[WRONG_KEY]["state"], log(config)[WRONG_KEY]["reason"]) == (
+        "withdrawn",
+        None,
+    )
+    export(LATER + timedelta(days=1), linked_as(tmp_path, path, "document"))
+    entry = log(config)[WRONG_KEY]
+    assert (entry["type"], entry["state"]) == ("google-doc", "withdrawn")
+    assert WRONG not in unwrapped(answer(config, "\n")[1])
+
+
+def test_the_scrub_still_uses_a_docs_earlier_copy_under_a_wrong_link(
+    config, export, terminal, tmp_path
+):
+    listed = replace(config, google_docs=(WRONG,))
+    fetch_each(config, "doc", "not found")
+    expected = ("unreachable", "not found")
+    text = cant_reach("not found")
+    check_wrong_link(config, export, tmp_path, expected, text, settings=listed)
+    found = [s for s in scrub_run.sources(listed)[0] if s.kind == "google-doc"]
+    assert [(s.id, s.original.is_file()) for s in found] == [(WRONG, True)]
 
 
 # The answers
