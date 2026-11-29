@@ -138,6 +138,10 @@ GOOGLE_FAILED = (
     "didn't fetch. They're fetched on a later export."
 )
 NOT_TRIED = "not asked for on this export"
+NONE_READABLE = (
+    "The approvals file next to config.toml can't be read now, and none of these docs are "
+    "listed in config.toml, so nothing was opened or fetched."
+)
 NONE_LEFT = "None of these docs are listed or approved any more, so no sign-in was opened."
 # How the last lines list the results, in this order.
 RESULTS = (
@@ -656,28 +660,28 @@ class GoogleStep:
     """What happened to each doc in this export's Google step, in memory only (#167)."""
 
     chosen: list[str] = field(default_factory=list, repr=False)  # the docs for this export
-    shown: set[str] = field(default_factory=set, repr=False)  # in a finished sign-in's picker
-    picked: set[str] = field(default_factory=set, repr=False)  # in any of those sign-ins
-    outcomes: dict[str, str] = field(default_factory=dict, repr=False)
+    signed: google_signin.SignedIn | None = None  # the newest sign-in this time
+    results: dict[str, str] = field(default_factory=dict, repr=False)  # each doc's newest
+    older: set[str] = field(default_factory=set, repr=False)  # those that got older text only
 
     def was_picked(self, doc: str) -> bool | None:
-        """None when no sign-in this time showed the doc, so nobody knows."""
-        return doc in self.picked if doc in self.shown else None
-
-    def result(self, doc: str) -> str | None:
-        """What became of a doc, or None if it wasn't asked for."""
-        outcome = self.outcomes.get(doc)
-        return google_fetch.result_of(outcome, self.was_picked(doc)) if outcome else None
+        """Whether the newest sign-in picked this doc. None if there was none, or it didn't
+        show the doc, so nobody knows."""
+        if self.signed is None or doc not in self.signed.shown:
+            return None
+        return doc in self.signed.picked
 
     def unread(self, docs: list[str]) -> list[str]:
-        return [doc for doc in docs if self.result(doc) != google_fetch.READ]
+        return [doc for doc in docs if self.results.get(doc) != google_fetch.READ]
 
     def now(self) -> tuple:
-        """config.toml, and the chosen docs it lists or the approvals file approves, both
-        read again now, so a doc withdrawn since isn't shown or asked for (must-refuse 1)."""
+        """config.toml, the chosen docs still listed or approved, and all that to_fetch()
+        found, read again now, so a doc withdrawn since isn't shown or asked for
+        (must-refuse 1)."""
         config = load_config()
-        wanted = {doc for doc, _ in google_fetch.to_fetch(config).docs}
-        return config, [doc for doc in self.chosen if doc in wanted]
+        found = google_fetch.to_fetch(config)
+        wanted = {doc for doc, _ in found.docs}
+        return config, [doc for doc in self.chosen if doc in wanted], found
 
     def choose(self) -> None:
         config = load_config()
@@ -687,23 +691,29 @@ class GoogleStep:
     def sign_in(self, need: list[str], say: Say) -> tuple[list[str], frozenset[str]] | None:
         """One sign-in, showing every chosen doc still listed or approved now. Not opened
         when none of `need` is. Returns the docs shown and those picked."""
-        _, docs = self.now()
+        _, docs, found = self.now()
         if not set(need) & set(docs):
-            say(NONE_LEFT)
+            say(NONE_LEFT if found.approvals_read else NONE_READABLE)
             return None
-        signed = google_signin.sign_in(docs)
-        self.shown |= set(docs)
-        self.picked |= signed.picked
-        say(signed.report)
-        return docs, signed.picked
+        if count := len(found.unsure & set(docs)):
+            say(google_fetch.unsure_note(count))
+        self.signed = google_signin.sign_in(docs)
+        say(self.signed.report)
+        return docs, self.signed.picked
 
     def fetch(self, docs, say: Say) -> None:
         """Fetch these docs, and no others. collect() also checks each is still approved.
-        Until it gets to a doc, the doc counts as failed: an answer from before the newest
-        sign-in must not be put down to it."""
-        self.outcomes |= dict.fromkeys(docs, google_fetch.FAILED)
-        config = load_config()
-        say(google_fetch.collect(config, only=docs, outcomes=self.outcomes, picked=self.was_picked))
+        Each result is worked out now, with this sign-in's picks, so a later pick never
+        changes it. A doc this doesn't get to counts as failed."""
+        outcomes = dict.fromkeys(docs, google_fetch.FAILED)
+        try:
+            config = load_config()
+            say(google_fetch.collect(config, only=docs, outcomes=outcomes, picked=self.was_picked))
+        finally:
+            for doc, outcome in outcomes.items():
+                self.results[doc] = google_fetch.result_of(outcome, self.was_picked(doc))
+            got_older = {d for d, o in outcomes.items() if o == google_fetch.OLDER_TEXT}
+            self.older = (self.older - set(outcomes)) | got_older
 
 
 def keep_going(step: Callable[[], object], say: Say) -> None:
@@ -719,15 +729,15 @@ def keep_going(step: Callable[[], object], say: Say) -> None:
 
 
 def fetch_google(step: GoogleStep, say: Say) -> None:
-    """The fetch, after a sign-in if the newest fetch of any doc doesn't hold it. If Google
+    """The fetch, after a sign-in if any doc's newest fetch didn't get its current text or
+    find it unchanged. If Google
     refuses the sign-in, one new sign-in, and only the docs not read yet are asked for
     again: the new one may not reach those the first one read."""
-    config, docs = step.now()
+    config, docs, found = step.now()
     if not docs:
-        say(NONE_LEFT)
+        say(NONE_LEFT if found.approvals_read else NONE_READABLE)
         return
-    got = references.google_docs_fetched(config.data_dir)[0]
-    new = [doc for doc in docs if f"google:{doc}" not in got]
+    new = [doc for doc in docs if not google_fetch.newest_is_read(config.data_dir, doc)]
     if new:
         signed = step.sign_in(new, say)
         if signed is None:
@@ -746,9 +756,12 @@ def offer_retry(step: GoogleStep, ask: Ask, say: Say) -> None:
     more sign-in (#167). Only those docs picked this time are fetched. Nothing else is asked
     for again: the new sign-in may not reach a doc read earlier in this export, and saving
     "not found" would hide that it was read."""
-    missed = [doc for doc in step.now()[1] if step.result(doc) == google_fetch.NOT_PICKED]
+    _, docs, found = step.now()
+    missed = [doc for doc in docs if step.results.get(doc) == google_fetch.NOT_PICKED]
     if not missed:
         return
+    if count := len(found.unsure & set(missed)):
+        say(google_fetch.unsure_note(count))
     question = (
         f"{len(missed)} approved or listed doc(s) weren't picked. Sign in again to pick "
         "them? [y/N] "
@@ -757,8 +770,8 @@ def offer_retry(step: GoogleStep, ask: Ask, say: Say) -> None:
         return
     say("Select every doc again, also the ones you picked before, so later exports can read them.")
     signed = step.sign_in(missed, say)
-    if signed is not None and (found := set(missed) & signed[1]):
-        step.fetch(found, say)
+    if signed is not None and (again := set(missed) & signed[1]):
+        step.fetch(again, say)
 
 
 def collect_docs(ask: Ask, say: Say) -> GoogleStep:
@@ -791,17 +804,22 @@ def say_results(step: GoogleStep, say: Say) -> None:
     wanted = google_fetch.to_fetch(config)
     docs = [doc for doc, _ in wanted.docs]
     files = {*docs, *wanted.not_docs}
+    if not wanted.approvals_read:
+        say(google_fetch.APPROVALS_UNREADABLE)
     if not files:
         return
     results = {doc: google_fetch.NOT_A_DOC for doc in wanted.not_docs}
     for doc in docs:
         waits = step.chosen and doc not in step.chosen
-        results[doc] = step.result(doc) or (google_fetch.LEFT if waits else NOT_TRIED)
+        results[doc] = step.results.get(doc) or (google_fetch.LEFT if waits else NOT_TRIED)
     counts = Counter(results.values())
     say(f"Google files listed or approved: {len(files)}. On this export:")
     for result in RESULTS:
         if counts[result] or result == google_fetch.READ:
             say(f"  {result}: {counts[result]}")
+            unsure = sum(results[doc] == result for doc in wanted.unsure)
+            if unsure and result == google_fetch.NOT_PICKED:
+                say(f"    {google_fetch.unsure_note(unsure)}")
     copies = {
         source.id
         for source in scrub_run.sources(config)[0]
@@ -809,12 +827,18 @@ def say_results(step: GoogleStep, say: Say) -> None:
     }
     read = {doc for doc, result in results.items() if result == google_fetch.READ}
     never = {
-        doc for doc in files - read - copies if google_fetch.last_read(config.data_dir, doc) is None
+        doc for doc in files - read - copies if not google_fetch.ever_fetched(config.data_dir, doc)
     }
     if unread := files - read:
         say(
             f"Not read on this export: {len(unread)}. Using the copy from an earlier fetch: "
-            f"{len(unread & copies)}. Never fetched, so not scrubbed or pushed: {len(never)}."
+            f"{len(unread & copies - step.older)}. Never fetched, so not scrubbed or pushed: "
+            f"{len(never)}."
+        )
+    if older := unread & copies & step.older:
+        say(
+            f"Only older text could be fetched: {len(older)}. Their copies may use it, and "
+            "don't count as read."
         )
     if empty := files - copies - never:
         say(

@@ -416,14 +416,21 @@ def google_docs_sign_in(config: Config) -> str:
     listed or approved, at most LIMIT of them, and none opens with no docs to show."""
     wanted = google_fetch.to_fetch(config)
     docs = google_fetch.first_docs(config.data_dir, wanted.docs)
-    report = [google_signin.sign_in([doc_id for doc_id, _ in docs]).report]
+    notes = []
     if left := len(wanted.docs) - len(docs):
-        report.append(f"{left} doc(s) weren't shown: {len(docs)} at most each time.")
+        notes.append(f"{left} doc(s) weren't shown: {len(docs)} at most each time.")
     if wanted.not_docs:
-        report.append(f"{len(wanted.not_docs)} approved file(s) left out: not a Google Doc.")
+        notes.append(f"{len(wanted.not_docs)} file(s) left out: not a Google Doc.")
     if not wanted.approvals_read:
-        report.append(google_fetch.APPROVALS_UNREADABLE)
-    return "\n".join(report)
+        notes.append(google_fetch.APPROVALS_UNREADABLE)
+    if not docs:  # the notes say why
+        raise google_signin.SignInError("\n".join([google_signin.NO_DOCS, *notes]))
+    ids = [doc_id for doc_id, _ in docs]
+    if count := len(wanted.unsure & set(ids)):
+        notes.append(google_fetch.unsure_note(count))
+    for note in notes:  # before the sign-in, so they still show if it fails
+        print(note)
+    return google_signin.sign_in(ids).report
 
 
 def run_scrub() -> int:

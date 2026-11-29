@@ -8,7 +8,7 @@ that's also opted in, saves what it got unchanged with `save_fetch()`, and then
 its latest decision in the approvals file is "approved" (consent/approvals.py). A doc must
 be opted in and picked: an opted-in doc that wasn't picked looks like one the login can't
 open. A withdrawn or skipped doc is never asked for, and if the approvals file can't be
-read, only the listed docs are. An approved file the reference log knows is a Sheet or
+read, only the listed docs are. A file the reference log knows is a Sheet or
 Slides file is left out (#167): it's never shown at sign-in or asked for. At most LIMIT docs
 are fetched at a time (first_docs()).
 
@@ -78,8 +78,10 @@ CHUNK = 2000
 NO_ACCESS, NOT_FOUND = "no access", "not found"
 NOT_A_DOC, A_FOLDER = "not a Google Doc", "a folder"
 NEW, UNCHANGED, NO_CHANGELOG = "new", "unchanged", "no whole changelog"
-# A fetch that saved no text: too little to say the doc was read. And one that failed.
-NO_TEXT, FAILED = "its text couldn't be fetched", "failed"
+# A fetch without the doc's current text, which doesn't count as a read: one that got only
+# older text, and one that got none. And one that failed.
+OLDER_TEXT, NO_TEXT = "only older text could be fetched", "its text couldn't be fetched"
+FAILED = "failed"
 # What became of each doc, as result_of() says it and the export counts it (#167).
 READ = "read"
 NOT_PICKED = "not picked at sign-in"
@@ -258,13 +260,17 @@ def last_saved(folder: Path, name: str) -> str | None:
     fetches, _, _ = read_fetches(folder)
     with_file: list[Fetch] = [f for f in fetches if name in f.files]
     for fetch in reversed(with_file):
-        try:
-            modified = (fetch.json("metadata.json") or {}).get("modifiedTime")
-        except (OSError, UnicodeDecodeError, ValueError, AttributeError):
-            continue
-        if modified:
+        if modified := modified_time(fetch):
             return modified
     return None
+
+
+def modified_time(fetch: Fetch) -> str | None:
+    """Drive's modified time, as this fetch saved it, or None if it can't be read."""
+    try:
+        return (fetch.json("metadata.json") or {}).get("modifiedTime")
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+        return None
 
 
 def last_reason(folder: Path) -> str | None:
@@ -278,13 +284,55 @@ def last_reason(folder: Path) -> str | None:
         return None
 
 
-def changed_since(modified: str | None, before: str | None) -> bool:
-    if not modified or not before:
-        return True
+def same_time(one: str | None, other: str | None) -> bool:
+    """Whether two of Drive's times are the same moment, however they're written. Only that
+    shows a doc is unchanged: its modified time can also be set back. A time that's missing
+    or can't be read matches nothing."""
     try:
-        return exact(modified) > exact(before)
+        return bool(one and other) and exact(one) == exact(other)
     except DocumentError:
+        return False
+
+
+def newest_listed(revisions: list[dict]) -> dict:
+    """The newest revision in Drive's list, by number. Empty if none has one."""
+    numbered = [r for r in revisions if str(r.get("id", "")).isdigit()]
+    return max(numbered, key=lambda r: int(r["id"]), default={})
+
+
+def current_text(modified: str | None, names: Iterable[str], revisions: list[dict]) -> bool:
+    """Whether a fetch's files, by name, hold the doc's text as of `modified`, its modified
+    time when the fetch began (#167, must-refuse 6). An export is the text as it stands. A
+    whole changelog goes up to the newest revision Drive listed, and that list can be
+    behind. So it, or that revision's own text, counts only if that revision was made at
+    `modified`. An older revision's text never does."""
+    names = set(names)
+    if "export.txt" in names:
         return True
+    newest = newest_listed(revisions)
+    if not same_time(modified, newest.get("modifiedTime")):
+        return False
+    return "changelog.json" in names or f"revision-{newest['id']}.txt" in names
+
+
+def read_state(fetches: list[Fetch]) -> tuple[datetime | None, str | None]:
+    """From a doc's saved fetches, oldest first: when one last got the current text, or
+    found the doc unchanged since one did (which saves no text again); and the modified time
+    that text is for. Both None if none did."""
+    read = text_modified = None
+    for fetch in fetches:
+        if "access.json" in fetch.files:
+            continue
+        modified = modified_time(fetch)
+        try:
+            revisions = [revision for _, revision in fetch.pages("revisions")]
+        except (GoogleDocError, OSError, ValueError, AttributeError):
+            revisions = []
+        if current_text(modified, fetch.files, revisions):
+            read, text_modified = exact(fetch.fetched_at), modified
+        elif read is not None and same_time(modified, text_modified):
+            read = exact(fetch.fetched_at)
+    return read, text_modified
 
 
 def fetch_doc(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[str, list[str]]:
@@ -340,8 +388,10 @@ def fetch_doc(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[s
     if comments:
         files |= saved_pages("comments", comments)
     modified = metadata.get("modifiedTime")
-    changed = changed_since(modified, last_saved(folder, "changelog.json"))
-    if changed:
+    changed = not same_time(modified, last_saved(folder, "changelog.json"))
+    # Whether the current text was saved before, and the doc hasn't changed since.
+    held = same_time(modified, read_state(read_fetches(folder)[0])[1])
+    if changed or not held:
         pages = part(
             "revision list",
             lambda: google.pages(
@@ -356,20 +406,27 @@ def fetch_doc(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[s
         )
         if export is not None:
             history["export.txt"] = export
-        numbers = [int(r["id"]) for r in revisions if str(r.get("id", "")).isdigit()]
+        newest = newest_listed(revisions)
         # Without the newest revision's number, no changelog can be checked as whole, so none
         # is asked for (must-refuse 6).
-        changelog = whole_changelog(google, doc_id, max(numbers)) if numbers else None
+        changelog = whole_changelog(google, doc_id, int(newest["id"])) if newest else None
         if changelog is None:
             # A retry on a doc that hasn't changed adds nothing, so raw doesn't grow by it.
-            if changed_since(modified, last_saved(folder, "export.txt")):
+            if not (held and same_time(modified, last_saved(folder, "export.txt"))):
                 files |= history | revision_texts(google, doc_id, revisions)
-            save_fetch(data, doc_id, fetch_id, at, ROUTE, files)
-            text_saved = export is not None or any(n.startswith("revision-") for n in files)
-            return (NO_CHANGELOG if text_saved else NO_TEXT), missing
-        files |= history | {"changelog.json": changelog}
+        else:
+            history["changelog.json"] = changelog
+            # The same goes for a changelog saved before, unless the current text is new.
+            if changed or current_text(modified, history, revisions):
+                files |= history
+        read = held or current_text(modified, files, revisions)
+        save_fetch(data, doc_id, fetch_id, at, ROUTE, files)
+        if not read:
+            older = any(n == "changelog.json" or n.startswith("revision-") for n in files)
+            return (OLDER_TEXT if older else NO_TEXT), missing
+        return (NO_CHANGELOG if changelog is None else NEW), missing
     save_fetch(data, doc_id, fetch_id, at, ROUTE, files)
-    return (NEW if changed else UNCHANGED), missing
+    return UNCHANGED, missing
 
 
 def revision_texts(google: Google, doc_id: str, revisions: list[dict]) -> dict[str, str]:
@@ -394,41 +451,71 @@ class Wanted(NamedTuple):
 
     docs: list[tuple[str, str]]  # each doc to fetch, with how the report names it
     approvals_read: bool  # whether the approvals file could be read
-    not_docs: frozenset[str]  # approved files known not to be Google Docs, left out
+    not_docs: frozenset[str]  # files known not to be Google Docs, left out
+    unsure: frozenset[str] = frozenset()  # approved files in `docs` not known to be Docs
 
 
 def to_fetch(config: Config) -> Wanted:
     """Each doc to fetch, with how the report names it. Listed docs come first, named by
     their place in `google_docs` ("Entry 2"). Then the Google files approved at review that
     aren't listed, named by their letter in `consent withdraw` ("Approved item c"), so a
-    report never needs a doc's ID or title. Left out: an approved file the reference log
-    knows is a Sheet or Slides file. One of unknown type stays in, and so does every one if
-    the log can't be read."""
-    docs = [(doc_id, f"Entry {n}") for n, doc_id in enumerate(config.google_docs, start=1)]
+    report never needs a doc's ID or title. Left out: a listed or approved file the
+    reference log knows is a Sheet or Slides file. One of unknown type stays in, and
+    so does every one if the log can't be read."""
+    log = references.load(references.log_dir(config.data_dir) / "references.jsonl") or {}
+
+    def kind(doc_id: str) -> str | None:
+        return log.get(f"{approvals.GOOGLE_PREFIX}{doc_id}", {}).get("type")
+
+    listed = set(config.google_docs)
+    not_docs, unsure = {doc_id for doc_id in listed if kind(doc_id) in NOT_GOOGLE_DOCS}, set()
+    entries = enumerate(config.google_docs, start=1)
+    docs = [(doc_id, f"Entry {n}") for n, doc_id in entries if doc_id not in not_docs]
     decisions = approvals.read_decisions(approvals.approvals_file(config))
     if decisions is None:
-        return Wanted(docs, False, frozenset())
-    listed = set(config.google_docs)
-    log = references.load(references.log_dir(config.data_dir) / "references.jsonl") or {}
-    not_docs = set()
+        return Wanted(docs, False, frozenset(not_docs))
     keys = approvals.approved_keys(decisions)
     for letter, key in zip(approvals.letters(len(keys)), keys, strict=True):
         doc_id = key.removeprefix(approvals.GOOGLE_PREFIX)
         if not key.startswith(approvals.GOOGLE_PREFIX) or doc_id in listed:
             continue
-        if log.get(key, {}).get("type") in NOT_GOOGLE_DOCS:
+        if kind(doc_id) in NOT_GOOGLE_DOCS:
             not_docs.add(doc_id)
-        else:
-            docs.append((doc_id, f"Approved item {letter}"))
-    return Wanted(docs, True, frozenset(not_docs))
+            continue
+        docs.append((doc_id, f"Approved item {letter}"))
+        if kind(doc_id) != references.GOOGLE_TYPES["document"]:
+            unsure.add(doc_id)
+    return Wanted(docs, True, frozenset(not_docs), frozenset(unsure))
+
+
+def unsure_note(count: int) -> str:
+    """What to say when some of the files may not be Google Docs, which the picker leaves
+    out. A count only."""
+    return (
+        f"{count} of these may not be Google Docs. Google's list shows only Google Docs, so "
+        "any other file isn't in it and can't be picked."
+    )
+
+
+def ever_fetched(data: Path, doc_id: str) -> bool:
+    """Whether any fetch got something from this doc, not just why it couldn't be read."""
+    fetches, _, _ = read_fetches(document_dir(data, google_doc.SOURCE, doc_id))
+    return any("access.json" not in f.files for f in fetches)
 
 
 def last_read(data: Path, doc_id: str) -> datetime | None:
-    """When this doc was last fetched, not counting fetches that only say it couldn't be
-    read. None if it never was."""
+    """When this doc's current text was last read: see read_state(). None if it never was."""
+    return read_state(read_fetches(document_dir(data, google_doc.SOURCE, doc_id))[0])[0]
+
+
+def newest_is_read(data: Path, doc_id: str) -> bool:
+    """Whether this doc's newest fetch got its current text, or found it unchanged."""
     fetches, _, _ = read_fetches(document_dir(data, google_doc.SOURCE, doc_id))
-    read = [exact(f.fetched_at) for f in fetches if "access.json" not in f.files]
-    return max(read, default=None)
+    return (
+        bool(fetches)
+        and read_state(fetches)[0] == exact(fetches[-1].fetched_at)
+        and ("access.json" not in fetches[-1].files)
+    )
 
 
 def first_docs(data: Path, docs: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -475,14 +562,13 @@ def collect(
     problems = [] if wanted.approvals_read else [APPROVALS_UNREADABLE]
     if wanted.not_docs:
         problems.append(
-            f"{len(wanted.not_docs)} approved file(s) left out: {NOT_A_DOC} (a Sheet or "
-            "Slides file)."
+            f"{len(wanted.not_docs)} file(s) left out: {NOT_A_DOC} (a Sheet or Slides file)."
         )
     if not wanted.docs:
         return "\n".join(
             [
-                f"No docs are listed under google_docs in {config.path} or approved at review, "
-                "so nothing was fetched.",
+                f"No Google Docs are listed under google_docs in {config.path} or approved "
+                "at review, so nothing was fetched.",
                 *problems,
             ]
         )
@@ -517,7 +603,7 @@ def collect(
             build_report(config)
         raise
     in_list = sum(doc_id in listed for doc_id, _ in docs)
-    failed = counts[FAILED] + counts[NO_TEXT]
+    failed = counts[FAILED] + counts[OLDER_TEXT] + counts[NO_TEXT]
     done = sum(counts[k] for k in (NEW, UNCHANGED, NO_CHANGELOG)) + failed
     report = [
         f"{len(docs)} doc(s) to fetch ({in_list} listed, {len(docs) - in_list} approved at "
@@ -556,7 +642,7 @@ def fetch_one(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[s
             f"{outcome}, so it has no suggestions yet. What could be fetched was saved, and "
             "the changelog is tried again on the next run."
         )
-    elif outcome == NO_TEXT:
+    elif outcome in (OLDER_TEXT, NO_TEXT):
         said.append(f"{outcome}, so it doesn't count as read. It's tried again on the next run.")
     return outcome, said
 

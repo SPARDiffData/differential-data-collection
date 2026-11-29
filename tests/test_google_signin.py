@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import socket
+import socketserver
 import threading
 import time
 import traceback
@@ -383,6 +384,76 @@ def test_must_refuse_167_1_the_hand_run_sign_in_opens_nothing_with_no_docs(
     assert "no listed or approved Google Docs" in capsys.readouterr().err
 
 
+def test_with_approvals_unreadable_and_nothing_listed_the_refusal_says_so(
+    monkeypatch, capsys, tmp_path, no_real_config
+):
+    hand_run_config(tmp_path, no_real_config)
+    (no_real_config.parent / "approvals.jsonl").write_text("FAKE-DOC not JSON\n", "utf-8")
+    monkeypatch.setattr(google_signin, "LocalPage", lambda *a: pytest.fail("a sign-in started"))
+    assert cli.main(["collect", "google-docs", "sign-in"]) == 1
+    err = capsys.readouterr().err
+    assert "no listed or approved Google Docs" in err and "FAKE-" not in err
+    assert "Couldn't read the approvals file" in err
+
+
+@pytest.mark.parametrize("left_out", [True, False], ids=["a known Sheet", "unknown type"])
+def test_the_hand_run_sign_in_counts_files_that_arent_or_may_not_be_docs(
+    monkeypatch, capsys, tmp_path, no_real_config, left_out
+):
+    doc, shown = "FAKE-FILE-00000001", []
+    found = ([], True, frozenset([doc])) if left_out else ([(doc, "Approved item a")], True)
+    wanted = cli.google_fetch.Wanted(
+        *found, **({} if left_out else {"not_docs": frozenset(), "unsure": frozenset([doc])})
+    )
+
+    def record(docs):
+        shown.append(docs)
+        return google_signin.SignedIn(frozenset(docs), frozenset(), 0, tmp_path)
+
+    hand_run_config(tmp_path, no_real_config)
+    monkeypatch.setattr(cli.google_fetch, "to_fetch", lambda config: wanted)
+    monkeypatch.setattr(google_signin, "sign_in", record)
+    assert cli.main(["collect", "google-docs", "sign-in"]) == (1 if left_out else 0)
+    printed = capsys.readouterr()
+    assert "FAKE-" not in printed.out + printed.err
+    if left_out:
+        assert shown == [] and "1 file(s) left out: not a Google Doc." in printed.err
+    else:
+        assert shown == [[doc]] and cli.google_fetch.unsure_note(1) in printed.out
+
+
+@pytest.mark.parametrize("fails", [True, False], ids=["sign-in fails", "sign-in works"])
+def test_the_hand_run_sign_ins_notes_show_once_before_the_picker(
+    monkeypatch, capsys, tmp_path, no_real_config, fails
+):
+    docs = [(f"FAKE-DOC-{n:020}", f"Entry {n}") for n in range(101)]
+    unsure = frozenset([docs[0][0]])
+    wanted = cli.google_fetch.Wanted(docs, False, frozenset(["FAKE-SHEET"]), unsure)
+    before = []
+
+    def record(ids):
+        before.append(capsys.readouterr().out)
+        if fails:
+            raise SignInError("No answer from the sign-in page: it timed out.")
+        return google_signin.SignedIn(frozenset(ids), frozenset(), 0, tmp_path)
+
+    hand_run_config(tmp_path, no_real_config)
+    monkeypatch.setattr(cli.google_fetch, "to_fetch", lambda config: wanted)
+    monkeypatch.setattr(google_signin, "sign_in", record)
+    assert cli.main(["collect", "google-docs", "sign-in"]) == (1 if fails else 0)
+    printed = capsys.readouterr()
+    after = printed.out + printed.err
+    for note in (
+        "1 doc(s) weren't shown: 100 at most each time.",
+        "1 file(s) left out: not a Google Doc.",
+        cli.google_fetch.APPROVALS_UNREADABLE,
+        cli.google_fetch.unsure_note(1),
+    ):
+        assert before[0].count(note) == 1 and note not in after
+    assert "FAKE-" not in before[0] + after
+    assert ("timed out" if fails else "Signed in.") in after
+
+
 @pytest.mark.parametrize("step", [["sign-in"], ["build"], []])
 def test_must_refuse_167_3_an_unexpected_error_in_a_command_shows_only_its_type(
     monkeypatch, capsys, tmp_path, no_real_config, step
@@ -541,6 +612,15 @@ def test_must_refuse_167_4_the_address_redirects_once_and_leaks_nothing(page):
         "/?state=&code=X",
         "/?state=%C3%A9&code=X",
         "/?state=FAKE-STATE&state=FAKE-OTHER&code=X",
+        "/?state=FAKE-STATE&state=&code=X",
+        "/?state=FAKE-STATE",
+        "/?state=FAKE-STATE&code=",
+        "/?state=FAKE-STATE&error=",
+        "/?state=FAKE-STATE&code=X&code=Y",
+        "/?state=FAKE-STATE&code=X&code=",
+        "/?state=FAKE-STATE&error=X&error=Y",
+        "/?state=FAKE-STATE&code=X&error=Y",
+        "/?state=FAKE-STATE&code=&error=Y",
         "/favicon.ico?state=FAKE-STATE&code=X",
     ],
 )
@@ -651,8 +731,346 @@ def test_stuck_connections_cant_outlast_the_time_limit(home):
         connection.close()
 
 
+@pytest.fixture
+def no_wake_up(monkeypatch):
+    """As on Windows, where shutting a socket down doesn't wake a thread waiting on it."""
+    monkeypatch.setattr(socket.socket, "shutdown", lambda self, how: None)
+
+
+def request_text(page, target: str) -> bytes:
+    host = page.address.removeprefix("http://")
+    return f"GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+
+
+def connect(page) -> socket.socket:
+    return socket.create_connection(page.server_address, timeout=10)
+
+
+def wait_for(check) -> None:
+    deadline = time.monotonic() + 5
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert check()
+
+
+def closes_in_time(page) -> None:
+    started = time.monotonic()
+    page.close()
+    assert time.monotonic() - started < google_signin.CLOSE_WAIT
+    assert local_threads() == []
+
+
+def request_threads() -> list[threading.Thread]:
+    return [t for t in local_threads() if "process_request" in t.name]
+
+
+def test_stuck_connections_end_without_being_woken(page, no_wake_up):
+    held = stuck(page.url)
+    wait_for(lambda: len(request_threads()) == 3)
+    closes_in_time(page)
+    for connection in held:
+        connection.close()
+
+
+def test_a_write_that_blocks_ends_without_being_woken(page, no_wake_up, monkeypatch):
+    waits = []
+
+    def never_ready(self, data):
+        waits.append(self.gettimeout())
+        time.sleep(self.gettimeout())
+        raise TimeoutError
+
+    # A stand-in, since how much a real socket takes before it blocks varies by system.
+    monkeypatch.setattr(socket.socket, "send", never_ready)
+    with connect(page) as reader:
+        reader.sendall(request_text(page, page.path))
+        wait_for(lambda: len(waits) >= 2)
+        closes_in_time(page)
+    assert max(waits) < 1
+
+
+def test_a_browser_that_reads_slowly_still_gets_the_whole_reply(page):
+    page.link = "https://accounts.google.com/" + "x" * 3_000_000
+    found = b""
+    with connect(page) as reader:
+        reader.sendall(request_text(page, page.path))
+        time.sleep(1)  # longer than one wait for the socket to take more
+        while part := reader.recv(65536):
+            found += part
+    assert page.link is None and b"x" * 3_000_000 in found
+    assert found.endswith(b"Content-Length: 0\r\n\r\n")
+
+
+def test_a_sender_of_one_byte_at_a_time_cant_keep_a_connection_or_the_page_open(
+    page, no_wake_up, monkeypatch
+):
+    def drip(connection):
+        try:
+            for _ in range(200):
+                connection.sendall(b"x")
+                time.sleep(0.02)
+        except OSError:
+            pass  # closed by the page
+
+    def dripping() -> tuple[socket.socket, threading.Thread]:
+        connection = connect(page)
+        sender = threading.Thread(target=drip, args=(connection,))
+        sender.start()
+        wait_for(lambda: len(request_threads()) == 1)
+        return connection, sender
+
+    with monkeypatch.context() as short:
+        short.setattr(google_signin, "CONNECTION_WAIT", 0.5)
+        connection, sender = dripping()
+        time.sleep(1.5)  # still sending, but past its own limit
+        assert request_threads() == []
+        connection.close()
+        sender.join()
+    connection, sender = dripping()
+    closes_in_time(page)
+    connection.close()
+    sender.join()
+
+
+def test_a_whole_request_that_arrives_slowly_still_works(page):
+    text = request_text(page, page.path)
+    with connect(page) as slow:
+        for start in range(0, len(text), 60):
+            slow.sendall(text[start : start + 60])
+            time.sleep(0.4)
+        assert slow.recv(4096).startswith(b"HTTP/1.0 302")
+
+
+@pytest.mark.parametrize("ends", ["sender stops", "page closes"])
+@pytest.mark.parametrize("target", ["link", "answer"])
+def test_must_refuse_167_4_part_of_a_request_is_never_used(page, ends, target):
+    target = page.path if target == "link" else "/?state=FAKE-STATE&code=PART"
+    link = page.link
+    with connect(page) as partial:
+        partial.sendall(request_text(page, target)[:-2])  # all but the blank line at the end
+        wait_for(lambda: len(request_threads()) == 1)
+        if ends == "sender stops":
+            partial.shutdown(socket.SHUT_WR)
+        else:
+            page.close()
+        try:
+            assert partial.recv(4096) == b""
+        except ConnectionError:
+            pass  # some systems reset it instead
+    wait_for(lambda: request_threads() == [])
+    assert page.link == link and page.answer is None
+
+
+def test_a_request_past_the_size_limit_is_dropped_not_used(page):
+    link = page.link
+    filler = b"X-Filler: " + b"x" * 990 + b"\r\n"
+    with connect(page) as large:
+        try:
+            large.sendall(request_text(page, page.path)[:-2] + filler * 70)
+            large.settimeout(3)  # well under the connection's own time limit
+            assert large.recv(4096) == b""
+        except ConnectionError:
+            pass  # some systems reset it, since not all of it was read
+    assert page.link == link
+
+
+@pytest.mark.parametrize("over, used", [(0, True), (1, False)], ids=["at the limit", "over"])
+def test_whole_headers_are_used_up_to_exactly_the_size_limit(page, over, used):
+    start = request_text(page, page.path)[:-2]
+    left = google_signin.REQUEST_LIMIT + over - len(start) - 2
+    lines = [1000] * (left // 1000 - 1)
+    lines.append(left - sum(lines))
+    for length in lines:
+        start += b"X-Filler: " + b"x" * (length - 12) + b"\r\n"
+    text = start + b"\r\n"
+    assert len(text) == google_signin.REQUEST_LIMIT + over
+    link, found = page.link, b""
+    with connect(page) as large:
+        try:
+            large.sendall(text[:1])  # so the last read can go past the limit
+            time.sleep(0.2)
+            large.sendall(text[1:])
+            large.settimeout(3)
+            found = large.recv(4096)
+        except ConnectionError:
+            pass  # some systems reset it, if not all of it was read
+    assert found.startswith(b"HTTP/1.0 302") if used else found == b""
+    assert page.link == (None if used else link)
+
+
+def test_a_request_that_finishes_as_the_page_closes_is_never_used(page, monkeypatch):
+    real, link = socket.socket.recv, page.link
+
+    def recv_as_it_closes(self, size):
+        data = real(self, size)
+        page.closing.set()
+        return data
+
+    monkeypatch.setattr(socket.socket, "recv", recv_as_it_closes)
+    with connect(page) as late:
+        late.sendall(request_text(page, page.path))
+        wait_for(page.closing.is_set)
+        closes_in_time(page)
+    assert page.link == link
+
+
+def test_a_connection_taken_while_the_page_closes_gets_nothing(page, no_wake_up):
+    page.closing.set()  # what close() does first, while new connections are still taken
+    link = page.link
+    with connect(page) as late:
+        try:
+            late.sendall(request_text(page, page.path))
+        except OSError:
+            pass  # closed already
+        wait_for(lambda: request_threads() == [])
+        closes_in_time(page)
+    assert page.link == link
+
+
 def test_a_long_browser_start_counts_towards_the_time_limit(home):
     started = time.monotonic()
     with pytest.raises(SignInError, match="timed out"):
         sign_in(DOCS, home, browser=lambda a: time.sleep(1.5), timeout=1.5)
     assert time.monotonic() - started < 2.8
+
+
+# #167: one time limit for the sign-in, and a close that can't hang
+
+
+def test_after_the_time_limit_nothing_is_redirected_or_accepted(page):
+    link = page.link
+    page.deadline = time.monotonic()
+    ignored(page, ask(page.url, page.path))
+    ignored(page, ask(page.url, "/?state=FAKE-STATE&code=X"))
+    assert page.link == link
+
+
+def test_an_answer_after_the_time_limit_is_refused_while_the_browser_call_still_runs(home):
+    def late(address, query):
+        time.sleep(0.7)
+
+    google = FakeGoogle(granted())
+    opened = browser(PICKED, late)  # answers before it returns, but past the time limit
+    with pytest.raises(SignInError, match="timed out"):
+        sign_in(DOCS, home, opener=google, browser=opened, timeout=0.5)
+    assert google.requests == [] and not (home / "google-token.json").exists()
+
+
+def test_an_answer_in_time_counts_though_the_browser_call_returns_late(home):
+    answer = browser(PICKED)
+
+    def slow_to_return(address):
+        answer(address)
+        time.sleep(2.3)
+
+    google = FakeGoogle(granted())
+    assert sign_in(DOCS, home, opener=google, browser=slow_to_return, timeout=2).picked
+
+
+def test_closing_a_page_whose_thread_never_started_doesnt_hang(monkeypatch):
+    local = google_signin.LocalPage("FAKE-STATE")
+
+    def cant_start(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(google_signin.threading.Thread, "start", cant_start)
+        with pytest.raises(RuntimeError):
+            local.start("https://accounts.google.com/FAKE")
+    closed = []
+    closer = threading.Thread(target=lambda: closed.append(local.close()), daemon=True)
+    closer.start()
+    closer.join(3)
+    assert closed == [None]  # it neither hung nor failed
+
+
+def test_a_stale_sign_of_a_connection_doesnt_hold_up_closing(monkeypatch):
+    # As when a waiting connection goes away before it's taken: accept() finds none.
+    class AlwaysReady(socketserver._ServerSelector):
+        def select(self, timeout=None):
+            return [True]
+
+    monkeypatch.setattr(socketserver, "_ServerSelector", AlwaysReady)
+    page = google_signin.LocalPage("FAKE-STATE")
+    page.start("https://accounts.google.com/FAKE")
+    time.sleep(0.1)  # it's in accept() now
+    closer = threading.Thread(target=page.close, daemon=True)
+    closer.start()
+    closer.join(google_signin.CLOSE_WAIT)
+    ended = not closer.is_alive()
+    if not ended:  # let it go, so it isn't left for the next test
+        connect(page).close()
+        closer.join(5)
+    assert ended and local_threads() == []
+
+
+def test_each_connection_gets_short_waits_not_the_listeners_mode(page, monkeypatch):
+    seen = []
+    real = google_signin.LocalPage.process_request
+
+    def record(self, request, address):
+        seen.append(request.gettimeout())
+        real(self, request, address)
+
+    monkeypatch.setattr(google_signin.LocalPage, "process_request", record)
+    assert page.socket.gettimeout() == google_signin.SLICE
+    waits = []
+    handle = google_signin.PageRequest.handle
+
+    def record_handle(self):
+        waits.append(self.connection.gettimeout())
+        handle(self)
+
+    monkeypatch.setattr(google_signin.PageRequest, "handle", record_handle)
+    assert ask(page.url, page.path).status == 302
+    assert seen == [None] and waits == [google_signin.SLICE]  # blocking, then short waits
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["answered", "timed out"])
+def test_the_wait_for_an_answer_is_in_short_slices_so_ctrl_c_gets_through(
+    home, monkeypatch, answers
+):
+    waits = []
+    start = google_signin.LocalPage.start
+
+    def record_waits(page, link):
+        wait = page.answered.wait
+        page.answered.wait = lambda timeout=None: waits.append(timeout) or wait(timeout)
+        return start(page, link)
+
+    def opened(address):
+        if answers:  # after the wait has begun
+            threading.Timer(0.6, browser(PICKED), [address]).start()
+
+    monkeypatch.setattr(google_signin.LocalPage, "start", record_waits)
+    google = FakeGoogle(granted())
+    if answers:
+        assert sign_in(DOCS, home, opener=google, browser=opened, timeout=10).picked
+    else:
+        started = time.monotonic()
+        with pytest.raises(SignInError, match="timed out"):
+            sign_in(DOCS, home, opener=google, browser=opened, timeout=1)
+        assert time.monotonic() - started >= 1
+    assert len(waits) > 1
+    assert all(wait is not None and 0 < wait <= google_signin.SLICE for wait in waits)
+
+
+def test_ctrl_c_while_waiting_stops_the_sign_in_and_closes_the_page(home, monkeypatch):
+    start = google_signin.LocalPage.start
+
+    def interrupt_the_second_wait(page, link):
+        waits = []
+
+        def wait(timeout=None):
+            waits.append(timeout)
+            if len(waits) == 2:
+                raise KeyboardInterrupt
+            return False
+
+        page.answered.wait = wait
+        return start(page, link)
+
+    monkeypatch.setattr(google_signin.LocalPage, "start", interrupt_the_second_wait)
+    with pytest.raises(KeyboardInterrupt):
+        sign_in(DOCS, home, browser=lambda address: None, timeout=10)
+    assert local_threads() == []

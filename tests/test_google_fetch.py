@@ -849,7 +849,7 @@ def test_a_known_sheet_or_slides_file_is_left_out_and_said(tmp_path, doc, kind):
     assert [d for d, _ in wanted.docs] == [DOC] and wanted.not_docs == {doc}
     report = fetch_all(tmp_path, google)
     assert not any(doc in url for url in google.urls())
-    assert "1 approved file(s) left out: not a Google Doc" in report and doc not in report
+    assert "1 file(s) left out: not a Google Doc" in report and doc not in report
 
 
 def test_a_file_of_unknown_type_is_still_fetched(tmp_path):
@@ -868,11 +868,21 @@ def test_a_log_that_cant_be_read_leaves_nothing_out(tmp_path):
     assert [d for d, _ in wanted.docs] == [SHEET] and not wanted.not_docs
 
 
-def test_a_listed_doc_stays_whatever_the_log_says(tmp_path):
-    decide(tmp_path, (f"google:{SHEET}", "approved"))
+@pytest.mark.parametrize("approved", [True, False], ids=["listed and approved", "listed"])
+@pytest.mark.parametrize("readable", [True, False], ids=["approvals read", "unreadable"])
+def test_a_known_sheet_is_left_out_once_even_if_its_listed(tmp_path, approved, readable):
+    if approved:
+        decide(tmp_path, (f"google:{SHEET}", "approved"))
+    if not readable:
+        (tmp_path / "approvals.jsonl").write_text("not JSON\n", encoding="utf-8")
     log_types(tmp_path, **{SHEET: "google-sheet"})
-    wanted = google_fetch.to_fetch(config_for(tmp_path, SHEET))
-    assert wanted.docs == [(SHEET, "Entry 1")] and not wanted.not_docs
+    config = config_for(tmp_path, SHEET, DOC)  # DOC isn't in the log: listed, so it stays
+    wanted = google_fetch.to_fetch(config)
+    assert wanted.docs == [(DOC, "Entry 2")] and wanted.not_docs == {SHEET}
+    google = fake()
+    report = fetch_all(tmp_path, google, SHEET, DOC)
+    assert "1 file(s) left out: not a Google Doc" in report
+    assert not any(SHEET in url for url in google.urls())
 
 
 def test_a_left_out_file_keeps_its_letter_in_withdraw(tmp_path):
@@ -910,6 +920,40 @@ def test_with_101_docs_the_never_read_come_first_then_the_ones_read_longest_ago(
     # A fetch that only says why a doc couldn't be read doesn't count as reading it.
     save_read(tmp_path, docs[2][0], 3, access_json='{"reason": "not found"}')
     assert google_fetch.first_docs(tmp_path, docs) == chosen
+
+
+def saved_at(modified: str) -> str:
+    return json.dumps({"modifiedTime": f"2026-10-{modified}T00:00:00Z"})
+
+
+def test_past_100_docs_a_fetch_with_no_text_doesnt_count_as_read(tmp_path):
+    docs = many(101)
+    last = docs[-1][0]
+    save_read(tmp_path, last, 1, metadata_json=saved_at("01"), comments_json="[]")
+    assert google_fetch.last_read(tmp_path, last) is None
+    assert google_fetch.ever_fetched(tmp_path, last)  # but it isn't "never fetched"
+    save_read(tmp_path, docs[0][0], 2)  # its text was read, so it waits instead
+    assert google_fetch.first_docs(tmp_path, docs) == docs[1:]
+
+
+@pytest.mark.parametrize("text", ["export_txt", "revision-2_txt", "changelog_json"])
+def test_a_fetch_that_finds_the_doc_unchanged_counts_as_a_read(tmp_path, text):
+    doc = many(1)[0][0]
+    files = {text.replace("_txt", ".txt"): "{}", "metadata_json": saved_at("01")}
+    # The newest listed revision is the current one, so its text or changelog is current.
+    files["revisions_json"] = json.dumps([{"id": "2", "modifiedTime": "2026-10-01T00:00:00Z"}])
+    save_read(tmp_path, doc, 1, **files)
+    save_read(tmp_path, doc, 2, metadata_json=saved_at("01"))  # unchanged
+    save_read(tmp_path, doc, 3, metadata_json=saved_at("03"))  # changed, and no text
+    save_read(tmp_path, doc, 4, access_json='{"reason": "not found"}')
+    assert google_fetch.last_read(tmp_path, doc) == datetime(2026, 10, 2, 9, tzinfo=UTC)
+
+
+def test_never_fetched_means_only_reasons_were_saved(tmp_path):
+    doc = many(1)[0][0]
+    assert not google_fetch.ever_fetched(tmp_path, doc)
+    save_read(tmp_path, doc, 1, access_json='{"reason": "not found"}')
+    assert not google_fetch.ever_fetched(tmp_path, doc)
 
 
 def test_the_hand_run_fetch_keeps_to_100_and_says_what_is_left(tmp_path):
@@ -999,3 +1043,186 @@ def test_what_was_read_before_the_sign_in_stopped_working_is_kept_and_built(tmp_
         )
     assert outcomes == {DOC: google_fetch.NEW}
     assert list((documents_dir(tmp_path) / "current").glob(f"*{DOC}.md"))
+
+
+# #167, must-refuse 6: only the current text, got or confirmed by this fetch, is a read.
+
+CURRENT, OLDER = "2026-10-09T09:00:00.000Z", "2026-10-01T09:00:00.000Z"
+
+
+def part_of_doc(export: bool, whole_changelog: bool, revisions: dict[str, str]) -> FakeGoogle:
+    """A doc last modified at CURRENT. `revisions`: the IDs Drive lists, each with its time.
+    Each revision's text can be had."""
+    google = FakeGoogle()
+    rows = [
+        {
+            "id": number,
+            "modifiedTime": at,
+            "exportLinks": {"text/plain": f"https://docs.google.com/document/d/{DOC}/export"},
+        }
+        for number, at in revisions.items()
+    ]
+    google.docs[DOC] = google.doc(revisions=rows)
+    if not export:
+        google.fail["/export?"] = [403] * 9
+    if not whole_changelog:
+        google.fail["/revisions/load"] = [403] * 9
+    return google
+
+
+def fetch_outcome(tmp_path, google, now=WHEN) -> str:
+    outcomes = {}
+    google_fetch.collect(
+        config_for(tmp_path, DOC), google, TOKEN, lambda _: None, now, outcomes=outcomes
+    )
+    return outcomes[DOC]
+
+
+@pytest.mark.parametrize(
+    "export, changelog_whole, revisions, read",
+    [
+        (True, True, {"2": CURRENT}, True),
+        (True, False, {"2": OLDER}, True),  # the export is the current text
+        (True, False, {}, True),
+        (False, True, {"2": CURRENT}, True),  # whole, up to the current revision
+        (False, True, {"1": OLDER, "2": OLDER}, False),  # whole, but the list is behind
+        (False, True, {"2": None}, False),  # nothing says the newest listed is current
+        (False, False, {"1": OLDER, "2": CURRENT}, True),  # the current revision's text
+        (False, False, {"1": OLDER}, False),  # only an older revision's text
+        (False, False, {}, False),
+    ],
+)
+def test_must_refuse_167_6_what_each_part_proves_about_the_current_text(
+    tmp_path, export, changelog_whole, revisions, read
+):
+    google = part_of_doc(export, changelog_whole, revisions)
+    outcome = fetch_outcome(tmp_path, google)
+    assert (google_fetch.result_of(outcome, True) == google_fetch.READ) is read
+    # The order past 100 docs and the next sign-in follow the same rule, from the files saved.
+    assert (google_fetch.last_read(tmp_path, DOC) is not None) is read
+    assert google_fetch.newest_is_read(tmp_path, DOC) is read
+    assert google_fetch.ever_fetched(tmp_path, DOC)
+    # Older text is still saved.
+    texts = [n for n in fetches(tmp_path)[0].files if n.startswith(("revision-", "changelog"))]
+    assert bool(texts) is bool(revisions)
+    # Asked again with nothing changed: the same answer, and never just "unchanged".
+    again = fetch_outcome(tmp_path, google, LATER)
+    assert (google_fetch.result_of(again, True) == google_fetch.READ) is read
+    assert google_fetch.newest_is_read(tmp_path, DOC) is read
+
+
+def test_must_refuse_167_6_the_current_revision_listed_without_its_text_isnt_a_read(tmp_path):
+    google = part_of_doc(False, False, {"1": OLDER, "2": CURRENT})
+    del google.docs[DOC]["revisions"][1]["exportLinks"]  # only the older one's text
+    assert fetch_outcome(tmp_path, google) == google_fetch.OLDER_TEXT
+    assert "revision-1.txt" in fetches(tmp_path)[0].files
+    assert google_fetch.last_read(tmp_path, DOC) is None
+
+
+def test_must_refuse_167_6_an_older_revisions_text_after_a_read_isnt_a_new_read(tmp_path):
+    first = part_of_doc(True, False, {"1": OLDER})
+    assert fetch_outcome(tmp_path, first) == google_fetch.NO_CHANGELOG
+    changed = part_of_doc(False, False, {"1": OLDER, "2": CURRENT})
+    changed.docs[DOC]["modifiedTime"] = "2026-10-11T08:00:00.000Z"
+    assert fetch_outcome(tmp_path, changed, LATER) == google_fetch.OLDER_TEXT
+    assert google_fetch.last_read(tmp_path, DOC) == WHEN
+    assert not google_fetch.newest_is_read(tmp_path, DOC)
+
+
+def test_current_text_already_saved_and_unchanged_is_a_read_though_the_export_fails(tmp_path):
+    assert fetch_outcome(tmp_path, part_of_doc(True, False, {})) == google_fetch.NO_CHANGELOG
+    again = part_of_doc(False, False, {})
+    assert fetch_outcome(tmp_path, again, LATER) == google_fetch.NO_CHANGELOG
+    assert google_fetch.newest_is_read(tmp_path, DOC)
+
+
+def test_a_changelog_that_wasnt_current_is_tried_again_without_saving_it_twice(tmp_path):
+    google = part_of_doc(False, True, {"1": OLDER, "2": OLDER})
+    assert fetch_outcome(tmp_path, google) == google_fetch.OLDER_TEXT
+    assert fetch_outcome(tmp_path, google, LATER) == google_fetch.NO_TEXT
+    assert sum("changelog.json" in f.files for f in fetches(tmp_path)) == 1
+    google.fail.clear()  # now the export works
+    later = datetime(2026, 10, 12, 9, 0, tzinfo=UTC)
+    assert fetch_outcome(tmp_path, google, later) == google_fetch.NEW
+    assert "export.txt" in fetches(tmp_path)[-1].files
+
+
+def test_a_newest_fetch_that_only_says_why_isnt_a_read(tmp_path):
+    assert not google_fetch.newest_is_read(tmp_path, DOC)
+    fetch_outcome(tmp_path, fake())
+    assert google_fetch.newest_is_read(tmp_path, DOC)
+    fetch_outcome(tmp_path, FakeGoogle(), LATER)
+    assert not google_fetch.newest_is_read(tmp_path, DOC)
+    assert google_fetch.last_read(tmp_path, DOC) == WHEN
+
+
+# A doc's modified time can be set back, so only the same time shows it's unchanged.
+
+
+@pytest.mark.parametrize("modified", [OLDER, "2026-10-09T08:59:59.999Z", None, "not a time"])
+def test_must_refuse_167_6_saved_text_isnt_current_at_any_other_time(tmp_path, modified):
+    assert fetch_outcome(tmp_path, part_of_doc(True, False, {})) == google_fetch.NO_CHANGELOG
+    again = part_of_doc(False, False, {})
+    again.docs[DOC]["modifiedTime"] = modified
+    assert fetch_outcome(tmp_path, again, LATER) == google_fetch.NO_TEXT
+    assert any("/export?" in url for url in again.urls())  # it's asked for again
+    assert google_fetch.last_read(tmp_path, DOC) == WHEN
+    assert not google_fetch.newest_is_read(tmp_path, DOC)
+
+
+def test_must_refuse_167_6_saved_text_with_no_time_doesnt_confirm_anything(tmp_path):
+    first = part_of_doc(True, False, {})
+    first.docs[DOC]["modifiedTime"] = None
+    fetch_outcome(tmp_path, first)
+    assert fetch_outcome(tmp_path, part_of_doc(False, False, {}), LATER) == google_fetch.NO_TEXT
+    assert not google_fetch.newest_is_read(tmp_path, DOC)
+
+
+def test_a_whole_changelog_saved_before_isnt_unchanged_after_the_time_is_set_back(tmp_path):
+    assert fetch_outcome(tmp_path, part_of_doc(True, True, {"2": CURRENT})) == google_fetch.NEW
+    back = part_of_doc(True, True, {"2": CURRENT})
+    back.docs[DOC]["modifiedTime"] = OLDER
+    assert fetch_outcome(tmp_path, back, LATER) == google_fetch.NEW
+    assert {"export.txt", "changelog.json"} <= set(fetches(tmp_path)[-1].files)
+    assert google_fetch.newest_is_read(tmp_path, DOC)
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["changelog", "revision text"])
+def test_must_refuse_167_6_a_list_thats_behind_isnt_current_after_the_time_is_set_back(
+    tmp_path, whole
+):
+    # Revision 2 is newer than the time the doc was set back to, but that doesn't make it
+    # the doc's current revision.
+    google = part_of_doc(False, whole, {"2": CURRENT})
+    google.docs[DOC]["modifiedTime"] = OLDER
+    assert fetch_outcome(tmp_path, google) == google_fetch.OLDER_TEXT
+    assert google_fetch.last_read(tmp_path, DOC) is None
+
+
+def test_text_fetched_at_an_earlier_time_again_is_saved_and_read(tmp_path):
+    # Read at CURRENT, then at OLDER from the current revision's text, then at CURRENT again:
+    # the export saved first isn't the newest text any more, so the new one is saved.
+    fetch_outcome(tmp_path, part_of_doc(True, False, {}))
+    back = part_of_doc(False, False, {"1": OLDER})
+    back.docs[DOC]["modifiedTime"] = OLDER
+    assert fetch_outcome(tmp_path, back, LATER) == google_fetch.NO_CHANGELOG
+    last = datetime(2026, 10, 12, 9, 0, tzinfo=UTC)
+    assert fetch_outcome(tmp_path, part_of_doc(True, False, {}), last) == google_fetch.NO_CHANGELOG
+    assert "export.txt" in fetches(tmp_path)[-1].files
+    assert google_fetch.last_read(tmp_path, DOC) == last
+
+
+def test_the_same_time_written_another_way_still_means_unchanged(tmp_path):
+    assert fetch_outcome(tmp_path, part_of_doc(True, True, {"2": CURRENT})) == google_fetch.NEW
+    again = part_of_doc(False, False, {})
+    again.docs[DOC]["modifiedTime"] = "2026-10-09T11:00:00+02:00"
+    assert fetch_outcome(tmp_path, again, LATER) == google_fetch.UNCHANGED
+    assert len(again.requests) == 2 and google_fetch.newest_is_read(tmp_path, DOC)
+
+
+def test_an_export_is_saved_when_the_current_text_came_only_from_a_revision(tmp_path):
+    first = part_of_doc(False, False, {"2": CURRENT})
+    assert fetch_outcome(tmp_path, first) == google_fetch.NO_CHANGELOG
+    again = part_of_doc(True, False, {"2": CURRENT})
+    assert fetch_outcome(tmp_path, again, LATER) == google_fetch.NO_CHANGELOG
+    assert "export.txt" in fetches(tmp_path)[-1].files

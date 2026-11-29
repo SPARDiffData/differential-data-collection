@@ -85,7 +85,7 @@ def approve(tmp_path, *docs) -> None:
 def test_must_refuse_167_6_mixed_results_are_counted_from_this_fetch(step, tmp_path):
     no_access, deck, broken = (f"FAKE-DOC-0000000000001{n}" for n in range(3))
     approve(tmp_path, DOC, OTHER, GONE, no_access, deck, broken, SHEET)
-    log_types(tmp_path, **{SHEET: "google-sheet", deck: "google-file"})
+    log_types(tmp_path, **{SHEET: "google-sheet", deck: "google-file", OTHER: "google-doc"})
     doc = step.google.doc
     step.docs = {DOC: doc(), OTHER: doc(), no_access: doc(), broken: doc()}
     step.docs[deck] = doc(mimeType="application/vnd.google-apps.presentation")
@@ -183,3 +183,125 @@ def test_a_doc_fetched_with_nothing_to_build_is_said_to_have_no_copy(step, tmp_p
     assert "Never fetched, so not scrubbed or pushed: 0." in results[-2]
     assert results[-1].startswith("Fetched, but with no copy to scrub or push: 1")
     assert step.copies() == set()
+
+
+def test_an_old_pick_doesnt_count_for_a_doc_fetched_again_after_a_new_sign_in(step, tmp_path):
+    # The first sign-in picks both, and is refused after DOC is read. The second picks only
+    # DOC, so OTHER's "not found" is because it wasn't picked, and the retry is offered.
+    approve(tmp_path, DOC, OTHER)
+    step.docs = {DOC: step.google.doc(), OTHER: step.google.doc()}
+    step.google.fail = {f"files/{OTHER}?": [401]}
+    step.picks = [{DOC, OTHER}, {DOC}]
+    results = step.run("", "n")
+    assert len(step.shown) == 2 and len(fetches(tmp_path)) == 1  # DOC isn't fetched again
+    assert "  read: 1" in results and "  not picked at sign-in: 1" in results
+
+
+def test_a_doc_picked_first_and_not_found_keeps_its_result_after_the_retry(step, tmp_path):
+    approve(tmp_path, GONE, OTHER)
+    step.docs = {OTHER: step.google.doc()}
+    step.picks = [{GONE}, {OTHER}]  # GONE isn't picked again, or fetched again
+    results = step.run("", "y")
+    assert "  read: 1" in results and "  picked, but Google said not found: 1" in results
+    assert "  not picked at sign-in" not in "\n".join(results)
+    assert sum(GONE in url for url in step.google.urls()) == 1
+
+
+def test_files_not_known_to_be_docs_are_counted_by_the_sign_in_retry_and_results(step, tmp_path):
+    approve(tmp_path, DOC, OTHER, GONE, UNLISTED)
+    log_types(tmp_path, **{DOC: "google-doc", GONE: "google-doc", OTHER: "google-file"})
+    step.picks = [{DOC}]  # UNLISTED isn't in the log at all
+    results = step.run("", "n")
+    assert step.shown == [{DOC, OTHER, GONE, UNLISTED}]  # unknown types stay in the list
+    note = export.google_fetch.unsure_note(2)
+    assert "Google's list shows only Google Docs" in note
+    assert step.said.count(note) == 2  # before the sign-in, and before the retry question
+    assert results.count(f"    {note}") == 1
+    assert results[results.index(f"    {note}") - 1] == "  not picked at sign-in: 3"
+
+
+def test_files_known_to_be_docs_or_listed_get_no_hint(step, tmp_path):
+    step.config = config_for(tmp_path, OTHER)  # listed, with no type in the log
+    approve(tmp_path, DOC)
+    log_types(tmp_path, **{DOC: "google-doc"})
+    step.picks = [set()]
+    step.run("", "n")
+    assert "may not be" not in "\n".join(step.said)
+
+
+@pytest.mark.parametrize("answer, shown", [("y", 2), ("n", 1)])
+def test_a_later_pick_doesnt_relabel_a_result_from_before_it(
+    step, tmp_path, monkeypatch, answer, shown
+):
+    # OTHER isn't picked, then is withdrawn before the question and approved again while it
+    # waits, so the retry shows it but is for GONE only. Its "not found" came before its pick.
+    approve(tmp_path, DOC, OTHER, GONE)
+    step.docs = {DOC: step.google.doc()}
+    step.picks = [{DOC}, {OTHER, GONE}]
+    collect = export.google_fetch.collect
+    once = []
+
+    def withdraw_after_the_first(config, **options):
+        report = collect(config, **options)
+        if not once:
+            once.append(1)
+            decide(tmp_path, (f"google:{OTHER}", "withdrawn"))
+        return report
+
+    monkeypatch.setattr(export.google_fetch, "collect", withdraw_after_the_first)
+
+    def ask(question):
+        if "weren't picked" in question:
+            assert question.startswith("1 approved")
+            approve(tmp_path, OTHER)
+            return answer
+        return ""
+
+    google_step = export.collect_docs(ask, step.said.append)
+    assert len(step.shown) == shown
+    assert google_step.results[OTHER] == export.google_fetch.NOT_PICKED
+
+
+def test_after_a_fetch_that_got_no_current_text_the_next_export_signs_in_again(step, tmp_path):
+    # Its newest fetch holds its metadata, so it isn't "unreachable", but it wasn't read.
+    approve(tmp_path, DOC)
+    step.docs = {DOC: step.google.doc()}
+    step.google.fail = {"/export": [403], "/revisions?": [403]}
+    step.picks = [{DOC}, {DOC}]
+    assert "  read: 0" in step.run("")
+    assert f"google:{DOC}" in references.google_docs_fetched(tmp_path)[0]
+    assert "  read: 1" in step.run("") and len(step.shown) == 2
+    assert "  read: 1" in step.run("") and len(step.shown) == 2  # now it was, so no more
+
+
+def test_must_refuse_167_6_a_copy_that_may_use_older_text_is_said_apart(step, tmp_path):
+    approve(tmp_path, DOC)
+    link = {"text/plain": f"https://docs.google.com/document/d/{DOC}/export"}
+    old = {"id": "1", "modifiedTime": "2026-10-01T09:00:00.000Z", "exportLinks": link}
+    step.docs = {DOC: step.google.doc(revisions=[old])}
+    step.google.fail = {"/export?": [403], "/revisions/load": [403, 403]}
+    step.picks = [{DOC}]
+    results = step.run("")
+    assert step.copies() == {DOC}  # built from the older revision
+    assert "  read: 0" in results and "  failed for another reason: 1" in results
+    assert "Using the copy from an earlier fetch: 0. Never fetched" in results[-2]
+    assert results[-1].startswith("Only older text could be fetched: 1.")
+
+
+@pytest.mark.parametrize("when", ["at the question", "at the retry"])
+def test_approvals_that_cant_be_read_arent_called_withdrawn(step, tmp_path, when):
+    approve(tmp_path, DOC, OTHER)
+    step.docs = {DOC: step.google.doc()}
+    step.picks = [{DOC}]
+
+    def ask(question):
+        if ("weren't picked" in question) == (when == "at the retry"):
+            (tmp_path / "approvals.jsonl").write_text("not JSON\n", encoding="utf-8")
+        return "y" if "weren't picked" in question else ""
+
+    google_step = export.collect_docs(ask, step.said.append)
+    assert len(step.shown) == (1 if when == "at the retry" else 0)  # nothing to show, so none
+    assert export.NONE_READABLE in step.said and export.NONE_LEFT not in step.said
+    step.said.clear()
+    export.say_results(google_step, step.said.append)
+    assert step.said == [export.google_fetch.APPROVALS_UNREADABLE]

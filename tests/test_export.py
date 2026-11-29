@@ -157,9 +157,7 @@ def world(tmp_path, monkeypatch):
             lambda c: export.google_fetch.Wanted([(d, "E") for d in w.docs], True, frozenset()),
         )
         monkeypatch.setattr(
-            export.references,
-            "google_docs_fetched",
-            lambda d: ({f"google:{x}" for x in w.fetched}, {}),
+            export.google_fetch, "newest_is_read", lambda data, doc: doc in w.fetched
         )
 
         def sign_in(docs):
@@ -1596,5 +1594,6 @@ def test_must_refuse_167_3_the_step_never_shows_which_docs(world):
     run(w)
     shown = "\n".join([*w.said, *w.asked])
     assert "FAKE-doc-id" not in shown and "google.com" not in shown
-    step = export.GoogleStep([A], {A}, {A}, {A: "new"})
+    signed = export.google_signin.SignedIn(frozenset([A]), frozenset([A]), 0, w.home)
+    step = export.GoogleStep([A], signed, {A: "read"}, {A})
     assert A not in repr(step)
