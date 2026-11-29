@@ -12,12 +12,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_google_fetch import TOKEN, FakeGoogle
 
 from diffdata.cli import main
+from diffdata.collect import google_fetch
+from diffdata.common import export as producer_export
 from diffdata.common.config import Config
 from diffdata.consent import approvals, review
 from diffdata.discover.slack_export import build, canvases_due
 from diffdata.discover.slack_inbox import begin, check, open_run, save
+from diffdata.scrub import run as scrub_run
 
 CHANNEL = "C00000001"
 PARENT = "1791295200.000100"
@@ -32,9 +36,11 @@ DRIVE = "google:FAKE-FILE-0010"
 TEAM_NOTES = "slack-file:F00000013"
 TAB = "slack-file:F00000014"
 SHEET_LINK = "<https://docs.google.com/spreadsheets/d/FAKE-SHEET-0010/edit#gid=0|Budget sheet>"
-# The list, oldest first: a) the doc, b) the sheet, c) the slides, d) the Drive file,
-# e) the canvas shared as an attachment, f) the canvas a tab notice names.
-LISTED = [DOC, SHEET, SLIDES, DRIVE, TEAM_NOTES, TAB]
+DRIVE_LINK = "<https://drive.google.com/file/d/FAKE-FILE-0010/view?usp=sharing>"
+# The list, oldest first: a) the doc, b) the Drive file, whose type isn't known, c) the
+# canvas shared as an attachment, d) the canvas a tab notice names. Never the sheet or the
+# slides (#167).
+LISTED = [DOC, DRIVE, TEAM_NOTES, TAB]
 # Nothing identifying may reach Claude's chat: the build's output and every error message.
 PRIVATE = ("FAKE-", "F0000", "U0000", "Draft", "Budget", "Team notes", "Sam", "http")
 
@@ -162,13 +168,13 @@ def test_the_screen_says_what_approving_means_then_lists_one_line_per_item(
         text = getattr(review, name).format(count=26)
         assert max(len(line) for line in text.split("\n")) < 80  # fits an 80-column window
     lines = items(screen)
-    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)", "e)", "f)"]
+    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)"]
     assert lines[0] == (
         "a) Google Doc · https://docs.google.com/document/d/FAKE-DOC-0010/edit#heading=h.fake01"
         ' · "Draft plan" · first referenced 2026-10-06 in #example-channel'
     )
-    assert lines[5] == (
-        "f) Slack canvas · ID F00000014, with no link in the saved data"
+    assert lines[3] == (
+        "d) Slack canvas · ID F00000014, with no link in the saved data"
         " · first referenced 2026-10-07 in #example-channel"
     )
 
@@ -198,6 +204,529 @@ def test_letters_go_past_z():
     assert review.letters(28)[-3:] == ["z", "aa", "ab"]
 
 
+# Sheets and Slides are never offered (#167, must-refuse 8)
+
+ONLY_DOCS = "only Google Docs are fetched"
+
+
+def fetched_or_left_out(config) -> tuple[set[str], set[str]]:
+    """The Google files to_fetch() keeps, and those it counts as "not a Google Doc"."""
+    wanted = google_fetch.to_fetch(config)
+    return (
+        {f"google:{doc}" for doc, _ in wanted.docs},
+        {f"google:{doc}" for doc in wanted.not_docs},
+    )
+
+
+def drive_link_as(tmp_path, *paths: str) -> str:
+    """The channel with the Drive file also linked as each of these kinds of file."""
+    links = [f"<https://docs.google.com/{path}/d/FAKE-FILE-0010/edit>" for path in paths]
+    return edited(
+        tmp_path, "references_channel.txt", DRIVE_LINK, " and ".join([DRIVE_LINK, *links])
+    )
+
+
+def keep_in_log(config, *keys: str, **changes) -> None:
+    """Keep only these sources in the saved log, changed as given."""
+    entries = [entry | changes for key, entry in log(config).items() if key in keys]
+    assert len(entries) == len(keys)
+    path = config.data_dir / "references" / "references.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+
+
+# Not answers: a range, and letters past the list, where the sheet and slides would be.
+@pytest.mark.parametrize(
+    "typed, is_answer",
+    [
+        ("all", True),
+        ("none", True),
+        ("all but a", True),
+        ("all but b-d", False),
+        ("all but e", False),
+        ("all but f", False),
+    ],
+)
+def test_must_refuse_167_8_no_answer_reaches_a_new_sheet_or_slides_file(
+    config, export, terminal, typed, is_answer
+):
+    export()
+    code, screen = answer(config, typed + "\n")
+    assert "FAKE-SHEET" not in screen and "FAKE-SLIDES" not in screen
+    assert len(items(screen)) == 4 and "4 new canvas(es) and Google file(s)" in screen
+    assert code == (0 if is_answer else 1)
+    assert set(decisions(config)) == (set(LISTED) if is_answer else set())
+    build(config)
+    for key in (SHEET, SLIDES):
+        assert (log(config)[key]["state"], log(config)[key]["reason"]) == (
+            "not-collected",
+            ONLY_DOCS,
+        )
+
+
+# Saved by a version from before #167, they're new.
+@pytest.mark.parametrize("saved", ["new", "not-collected"])
+def test_must_refuse_167_8_with_only_sheets_and_slides_nothing_is_waiting(
+    config, export, terminal, saved, capsys
+):
+    export()
+    reason = None if saved == "new" else ONLY_DOCS
+    keep_in_log(config, SHEET, SLIDES, state=saved, reason=reason)
+    assert answer(config, "all\n") == (0, "Nothing is waiting for review.\n")
+    capsys.readouterr()  # what the saves above printed
+    # The export's review says the same, so its rounds end with no question and no Claude.
+    asked: list[str] = []
+    said: list[str] = []
+    assert producer_export.collect_canvases(
+        config, lambda *a: asked.append("claude"), [], asked.append, said.append
+    )
+    assert asked == [] and said == ["\nThe review:"]
+    assert capsys.readouterr().out == "Nothing is waiting for review.\n"
+    assert not approvals_file(config).exists()
+
+
+def test_must_refuse_167_8_the_build_doesnt_count_sheets_and_slides_as_waiting(
+    config, export, terminal
+):
+    assert "4 canvas(es) or Google file(s) are waiting for review." in export()
+    answer(config, "all\n")
+    report = build(config)
+    assert "waiting for review" not in report
+    assert "4 Google file(s)" in report  # still in the log, and still counted in it
+    assert {SHEET, SLIDES} <= set(log(config))
+
+
+@pytest.mark.parametrize("key", [SHEET, SLIDES])
+@pytest.mark.parametrize(
+    "decision, state",
+    [("approved", "approved"), ("skipped", "declined"), ("withdrawn", "withdrawn")],
+)
+def test_must_refuse_167_8_an_earlier_answer_never_changes(
+    config, export, terminal, key, decision, state
+):
+    approvals.record(approvals_file(config), [(key, decision)], "all", T0)
+    before = approvals_file(config).read_bytes()
+    export()
+    assert (log(config)[key]["state"], log(config)[key]["reason"]) == (state, ONLY_DOCS)
+    assert approvals_file(config).read_bytes() == before  # the build never writes it
+    code, screen = answer(config, "all\n")
+    assert code == 0 and "FAKE-SHEET" not in screen and "FAKE-SLIDES" not in screen
+    assert approvals_file(config).read_bytes().startswith(before)  # only added to
+    assert decisions(config) == {key: decision} | dict.fromkeys(LISTED, "approved")
+    build(config)
+    assert log(config)[key]["state"] == state
+    fetched, left_out = fetched_or_left_out(config)
+    assert fetched == {DOC, DRIVE}
+    assert left_out == ({key} if decision == "approved" else set())
+
+
+@pytest.mark.parametrize("key, kind", [(SHEET, "Google Sheet"), (SLIDES, "Google Slides")])
+def test_an_approved_sheet_or_slides_file_can_still_be_withdrawn(
+    config, export, terminal, key, kind
+):
+    approvals.record(approvals_file(config), [(key, "approved")], "all", T0)
+    export()
+    assert fetched_or_left_out(config) == (set(), {key})
+    code, screen = answer(config, "a\n", "withdraw")
+    assert code == 0 and "Withdrawn: 1." in screen
+    assert [line.split(" · ")[0] for line in items(screen)] == [f"a) {kind}"]
+    assert decisions(config) == {key: "withdrawn"}
+    assert fetched_or_left_out(config) == (set(), set())
+    build(config)
+    assert log(config)[key]["state"] == "withdrawn"
+    assert "Nothing was approved at review" in answer(config, "\n", "withdraw")[1]
+    assert len(items(answer(config, "\n")[1])) == 4
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+def test_must_refuse_167_8_a_drive_link_found_to_be_a_sheet_or_slides_leaves_the_list(
+    config, export, terminal, tmp_path, path
+):
+    export()
+    assert "b) Google Drive file · https://drive.google.com/" in answer(config, "\n")[1]
+    export(LATER, drive_link_as(tmp_path, path))
+    _, screen = answer(config, "all\n")
+    assert "FAKE-FILE" not in screen
+    assert set(decisions(config)) == {DOC, TEAM_NOTES, TAB}
+    assert log(config)[DRIVE]["reason"] == ONLY_DOCS
+    # Linked as a Doc after that, it's offered: the last link read decides.
+    export(LATER + timedelta(days=1), drive_link_as(tmp_path, path, "document"))
+    assert [line.split(" · ")[0] for line in items(answer(config, "\n")[1])] == ["a) Google Doc"]
+
+
+@pytest.mark.parametrize(
+    "decision, state",
+    [("approved", "approved"), ("skipped", "declined"), ("withdrawn", "withdrawn")],
+)
+def test_must_refuse_167_8_an_answer_about_a_drive_link_holds_whatever_its_type_becomes(
+    config, export, terminal, tmp_path, decision, state
+):
+    approvals.record(approvals_file(config), [(DRIVE, decision)], "all", T0)
+    approved = {DRIVE} if decision == "approved" else set()
+    for days, paths, expected in (
+        (0, [], (approved, set())),
+        (1, ["spreadsheets"], (set(), approved)),
+        (2, ["spreadsheets", "document"], (approved, set())),
+    ):
+        export(T0 + timedelta(days=days), drive_link_as(tmp_path, *paths))
+        assert log(config)[DRIVE]["state"] == state
+        assert "FAKE-FILE" not in answer(config, "\n")[1]
+        assert fetched_or_left_out(config) == expected
+    assert decisions(config) == {DRIVE: decision}
+
+
+def test_must_refuse_167_8_a_file_taken_out_of_config_isnt_offered_when_its_type_changes(
+    config, export, terminal, tmp_path
+):
+    # Leaving google_docs withdraws it, and only its state in the log shows that. So the
+    # state stays while it's known as a sheet.
+    listed = replace(config, google_docs=(DRIVE.removeprefix("google:"),))
+    export(T0, drive_link_as(tmp_path, "spreadsheets"), listed)
+    assert log(config)[DRIVE]["state"] == "approved"
+    assert fetched_or_left_out(listed) == (set(), {DRIVE})
+    build(config)  # no longer listed
+    assert log(config)[DRIVE]["state"] == "withdrawn"
+    export(LATER, drive_link_as(tmp_path, "spreadsheets", "document"))
+    assert (log(config)[DRIVE]["type"], log(config)[DRIVE]["state"]) == ("google-doc", "withdrawn")
+    assert "FAKE-FILE" not in answer(config, "\n")[1]
+
+
+def test_must_refuse_167_8_a_type_found_while_the_list_is_shown_records_nothing(
+    config, export, terminal, capsys
+):
+    export()
+    path = config.data_dir / "references" / "references.jsonl"
+
+    def a_build_finds_its_type():
+        text = path.read_text(encoding="utf-8")
+        assert text.count('"google-file"') == 1
+        path.write_text(text.replace('"google-file"', '"google-sheet"'), encoding="utf-8")
+
+    assert answer(config, "all\n", meanwhile=a_build_finds_its_type)[0] == 1
+    assert "Something changed while the list was shown" in capsys.readouterr().err
+    assert not approvals_file(config).exists()
+
+
+# A Doc's ID in a wrong link, which opens it as a Sheet or Slides file. A file counts as a
+# Doc once any saved fetch got it, if it's opted in, withdrawn or skipped. It's never offered.
+WRONG = "FAKE-WRONG-LINK-0000001"
+WRONG_KEY = f"google:{WRONG}"
+WITHDRAWN = "Withdrawn: collected, listed or approved before, but not now."
+NOT_GOT = f"Not collected: {ONLY_DOCS}. Recorded as approved."
+SAVES_NOTHING = "a failed fetch"
+
+
+def cant_reach(reason: str) -> str:
+    return f"Listed in config.toml or approved, but diffdata can't reach it: {reason}."
+
+
+def saved_fetches(config) -> list[Path]:
+    return sorted((config.data_dir / "documents" / "google-doc" / WRONG / "raw").glob("*"))
+
+
+def fetch_each(config, *answers: str):
+    """Fetch WRONG once for each answer from a fake Google, before the log has its link. An
+    answer is "doc", "no access", "not found", SAVES_NOTHING, or another file's mimeType."""
+    for day, said in enumerate(answers):
+        google = FakeGoogle()
+        if said != "not found":
+            kind = google_fetch.GOOGLE_DOC if "/" not in said else said
+            google.docs[WRONG] = google.doc(mimeType=kind)
+        if said == "no access":
+            google.fail[WRONG] = [403]
+        if said == SAVES_NOTHING:
+            google.fail[WRONG] = [500] * google_fetch.ATTEMPTS
+        google_fetch.collect(
+            replace(config, google_docs=(WRONG,)),
+            opener=google,
+            token=TOKEN,
+            pause=lambda _: None,
+            now=T0 + timedelta(days=day),
+        )
+
+
+def linked_as(tmp_path, *paths: str) -> str:
+    """The channel with WRONG linked as each of these kinds of file, in order."""
+    links = [f"<https://docs.google.com/{path}/d/{WRONG}/edit>" for path in paths]
+    return edited(tmp_path, "references_channel.txt", SHEET_LINK, " and ".join(links))
+
+
+def unwrapped(screen: str) -> str:
+    return re.sub(r"\s+", "", screen)
+
+
+def check_wrong_link(config, export, tmp_path, expected, text, path="spreadsheets", settings=None):
+    """Build with a wrong link to WRONG, then check its state, its reason and what
+    references.md says, and that neither review nor the build's count has it."""
+    link = f"{path}/d/{WRONG}"
+    channel = edited(tmp_path, "references_channel.txt", "spreadsheets/d/FAKE-SHEET-0010", link)
+    report = export(LATER, channel, settings)
+    entry = log(config)[WRONG_KEY]
+    assert (entry["state"], entry["reason"]) == expected
+    view = (config.data_dir / "references" / "references.md").read_text(encoding="utf-8")
+    section = next(s for s in view.split("\n### ") if f"`{WRONG_KEY}`" in s)
+    assert section.split("\n")[2] == text
+    assert "4 canvas(es) or Google file(s) are waiting for review." in report
+    _, screen = answer(config, "\n", settings=settings)
+    assert len(items(screen)) == 4 and WRONG not in screen
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+@pytest.mark.parametrize(
+    "answers, expected, text",
+    [
+        (["doc", "not found"], ("unreachable", "not found"), cant_reach("not found")),
+        (["doc", "no access"], ("unreachable", "no access"), cant_reach("no access")),
+        (
+            ["doc", "no access", "not found"],
+            ("unreachable", "not found"),
+            cant_reach("not found"),
+        ),
+        (
+            ["no access", "doc", "not found"],
+            ("unreachable", "not found"),
+            cant_reach("not found"),
+        ),
+        (["not found"], ("approved", ONLY_DOCS), NOT_GOT),
+        (["not found", "doc"], ("collected", None), "Collected."),
+        (["doc", SAVES_NOTHING], ("collected", None), "Collected."),
+        ([SAVES_NOTHING], ("approved", ONLY_DOCS), NOT_GOT),
+    ],
+)
+def test_must_refuse_167_8_a_wrong_link_to_a_doc_never_offers_it(
+    config, export, terminal, tmp_path, path, answers, expected, text
+):
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    fetch_each(config, *answers)
+    check_wrong_link(config, export, tmp_path, expected, text, path)
+
+
+@pytest.mark.parametrize(
+    "kind", ["spreadsheet", "presentation", "folder", "shortcut", "not-google/pdf"]
+)
+def test_a_file_google_says_isnt_a_doc_never_counts_as_one(
+    config, export, terminal, tmp_path, kind
+):
+    fetch_each(config, kind if "/" in kind else f"application/vnd.google-apps.{kind}")
+    [saved] = saved_fetches(config)
+    assert {p.name for p in saved.iterdir()} == {"access.json", "fetch.json"}
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    check_wrong_link(config, export, tmp_path, ("approved", ONLY_DOCS), NOT_GOT)
+
+
+def unfinished(fetch: Path) -> None:
+    (fetch / "fetch.json").unlink()
+
+
+def unreadable(fetch: Path) -> None:
+    (fetch / "fetch.json").write_text("not JSON")
+
+
+def no_proof(fetch: Path) -> None:  # a Sheet can have comments and revisions too
+    for path in fetch.iterdir():
+        if path.name not in ("fetch.json", "comments.json", "revisions.json"):
+            path.unlink()
+
+
+def only_refused(fetch: Path) -> None:  # whatever else is there, it says it got nothing
+    (fetch / "access.json").write_text('{"reason": "no access"}')
+
+
+def damaged_metadata(fetch: Path) -> None:
+    (fetch / "metadata.json").write_bytes(b"\xff")
+
+
+def only(name: str):
+    def keep(fetch: Path) -> None:
+        for path in fetch.iterdir():
+            if path.name not in ("fetch.json", name):
+                path.unlink()
+        (fetch / name).write_text("{}")
+
+    return keep
+
+
+@pytest.mark.parametrize(
+    "change, is_a_doc",
+    [
+        (unfinished, False),
+        (unreadable, False),
+        (no_proof, False),
+        (only_refused, False),
+        (damaged_metadata, True),
+        (only("metadata.json"), True),
+        (only("changelog.json"), True),
+        (only("export.txt"), True),
+        (only("revision-2.txt"), True),
+    ],
+)
+def test_only_a_fetch_that_can_be_read_and_got_the_doc_shows_its_a_doc(
+    config, export, terminal, tmp_path, change, is_a_doc
+):
+    fetch_each(config, "doc", "not found")
+    change(saved_fetches(config)[0])
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    if is_a_doc:
+        expected, text = ("unreachable", "not found"), cant_reach("not found")
+    else:
+        expected, text = ("approved", ONLY_DOCS), NOT_GOT
+    check_wrong_link(config, export, tmp_path, expected, text)
+
+
+def test_a_reason_that_cant_be_read_after_the_doc_was_fetched(config, export, terminal, tmp_path):
+    fetch_each(config, "doc", "not found")
+    (saved_fetches(config)[1] / "access.json").write_bytes(b"\xff")
+    approvals.record(approvals_file(config), [(WRONG_KEY, "approved")], "all", T0)
+    reason = "it couldn't be read"
+    check_wrong_link(config, export, tmp_path, ("unreachable", reason), cant_reach(reason))
+
+
+@pytest.mark.parametrize("newest", ["doc", "not found"])
+def test_must_refuse_167_8_a_fetched_doc_withdrawn_under_a_wrong_link_stays_withdrawn(
+    config, export, terminal, tmp_path, newest
+):
+    fetch_each(config, "doc", newest)
+    approvals.record(approvals_file(config), [(WRONG_KEY, "withdrawn")], "a", T0)
+    check_wrong_link(config, export, tmp_path, ("withdrawn", None), WITHDRAWN)
+
+
+def test_must_refuse_167_8_a_fetched_doc_skipped_under_a_wrong_link_stays_skipped(
+    config, export, terminal, tmp_path
+):
+    fetch_each(config, "doc", "not found")
+    approvals.record(approvals_file(config), [(WRONG_KEY, "skipped")], "none", T0)
+    text = "Declined: skipped at review, so it isn't asked about again."
+    check_wrong_link(config, export, tmp_path, ("declined", None), text)
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+def test_must_refuse_167_8_a_fetched_doc_with_no_answer_isnt_offered_under_a_wrong_link(
+    config, export, terminal, tmp_path, path
+):
+    # Listed when it was fetched, but not now, and the log never had it. An earlier fetch
+    # isn't an answer. If it made this one withdrawn, the log would keep that, over a skip
+    # that couldn't be read at the time (see the test below).
+    fetch_each(config, "doc", "not found")
+    expected, text = ("not-collected", ONLY_DOCS), f"Not collected: {ONLY_DOCS}."
+    check_wrong_link(config, export, tmp_path, expected, text, path)
+    assert WRONG not in {s.id for s in scrub_run.sources(config)[0]}
+    # Once its type is corrected, it's offered, like any Doc with no answer.
+    export(LATER + timedelta(days=1), linked_as(tmp_path, path, "document"))
+    assert (log(config)[WRONG_KEY]["state"], log(config)[WRONG_KEY]["reason"]) == ("new", None)
+    assert WRONG in unwrapped(answer(config, "\n")[1])
+
+
+@pytest.mark.parametrize("saved", ["new", "not-collected", "history-only", "taken-back"])
+def test_must_refuse_167_8_no_saved_state_offers_a_fetched_doc_under_a_wrong_link(
+    config, export, terminal, saved
+):
+    export()
+    folder = config.data_dir / "documents" / "google-doc"
+    fetch_each(config, "doc", "not found")
+    (folder / WRONG).rename(folder / SHEET.removeprefix("google:"))
+    keep_in_log(config, SHEET, state=saved)
+    assert answer(config, "all\n") == (0, "Nothing is waiting for review.\n")
+    build(config)
+    # Not withdrawn, which the log would keep. None of these saved states is opted in.
+    assert (log(config)[SHEET]["state"], log(config)[SHEET]["reason"]) == (
+        "not-collected",
+        ONLY_DOCS,
+    )
+
+
+NOT_YET = ("not-collected", ONLY_DOCS)
+UNREACHABLE = ("unreachable", "not found")
+
+
+# Each state: with the approvals unreadable under a wrong link, then readable again, then
+# with the link corrected. The second and third are main's, and so is the first when the
+# newest fetch holds the Doc. `first` is what a readable build saves before all that. With
+# none, the unreadable build is the first to log the file.
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+@pytest.mark.parametrize(
+    "answers, decision, first, unreadable_state, after",
+    [
+        (["doc", "not found"], "skipped", ("declined", None), NOT_YET, ("declined", None)),
+        (["doc", "not found"], "skipped", None, NOT_YET, ("declined", None)),
+        (["doc", "not found"], "approved", UNREACHABLE, ("withdrawn", None), UNREACHABLE),
+        (["doc", "not found"], "approved", None, NOT_YET, UNREACHABLE),
+        (
+            ["doc", "not found"],
+            "withdrawn",
+            ("withdrawn", None),
+            ("withdrawn", None),
+            ("withdrawn", None),
+        ),
+        (["doc", "not found"], "withdrawn", None, NOT_YET, ("withdrawn", None)),
+        (["doc"], "skipped", None, ("withdrawn", None), ("withdrawn", None)),
+        (["doc"], "approved", ("collected", None), ("withdrawn", None), ("collected", None)),
+        (["doc"], "withdrawn", None, ("withdrawn", None), ("withdrawn", None)),
+    ],
+)
+def test_must_refuse_167_8_an_answer_holds_after_the_approvals_couldnt_be_read(
+    config, export, terminal, tmp_path, path, answers, decision, first, unreadable_state, after
+):
+    fetch_each(config, *answers)
+    file = approvals_file(config)
+    approvals.record(file, [(WRONG_KEY, decision)], "all", T0)
+    good = file.read_bytes()
+    damaged = good + b"not JSON\n"
+
+    def check_state(expected, code, saved):
+        entry = log(config)[WRONG_KEY]
+        assert (entry["state"], entry["reason"]) == expected
+        done, screen = answer(config, "\n")
+        assert done == code and WRONG not in unwrapped(screen)
+        if entry["reason"] == ONLY_DOCS:
+            assert WRONG not in {s.id for s in scrub_run.sources(config)[0]}
+        assert file.read_bytes() == saved
+
+    if first:
+        export(LATER, linked_as(tmp_path, path))
+        check_state(first, 0, good)
+    file.write_bytes(damaged)
+    report = export(LATER + timedelta(days=1), linked_as(tmp_path, path))
+    assert "approvals" in report
+    check_state(unreadable_state, 1, damaged)
+    file.write_bytes(good)
+    build(config)
+    check_state(after, 0, good)
+    export(LATER + timedelta(days=2), linked_as(tmp_path, path, "document"))
+    assert log(config)[WRONG_KEY]["type"] == "google-doc"
+    check_state(after, 0, good)
+
+
+@pytest.mark.parametrize("path", ["spreadsheets", "presentation"])
+def test_must_refuse_167_8_a_fetched_doc_taken_out_of_config_stays_withdrawn_when_corrected(
+    config, export, terminal, tmp_path, path
+):
+    # Here the log did have it as opted in, so it's withdrawn, as on main.
+    fetch_each(config, "doc", "not found")
+    listed = replace(config, google_docs=(WRONG,))
+    export(LATER, linked_as(tmp_path, path), listed)
+    assert log(config)[WRONG_KEY]["state"] == "unreachable"
+    build(config)  # no longer listed
+    assert (log(config)[WRONG_KEY]["state"], log(config)[WRONG_KEY]["reason"]) == (
+        "withdrawn",
+        None,
+    )
+    export(LATER + timedelta(days=1), linked_as(tmp_path, path, "document"))
+    entry = log(config)[WRONG_KEY]
+    assert (entry["type"], entry["state"]) == ("google-doc", "withdrawn")
+    assert WRONG not in unwrapped(answer(config, "\n")[1])
+
+
+def test_the_scrub_still_uses_a_docs_earlier_copy_under_a_wrong_link(
+    config, export, terminal, tmp_path
+):
+    listed = replace(config, google_docs=(WRONG,))
+    fetch_each(config, "doc", "not found")
+    expected = ("unreachable", "not found")
+    text = cant_reach("not found")
+    check_wrong_link(config, export, tmp_path, expected, text, settings=listed)
+    found = [s for s in scrub_run.sources(listed)[0] if s.kind == "google-doc"]
+    assert [(s.id, s.original.is_file()) for s in found] == [(WRONG, True)]
+
+
 # The answers
 
 
@@ -206,9 +735,9 @@ def test_letters_go_past_z():
     [
         ("all", []),
         ("none", LISTED),
-        ("all but b, d", [SHEET, DRIVE]),
-        ("all but b,d", [SHEET, DRIVE]),
-        ("  ALL  but  b   d ", [SHEET, DRIVE]),
+        ("all but b, d", [DRIVE, TAB]),
+        ("all but b,d", [DRIVE, TAB]),
+        ("  ALL  but  b   d ", [DRIVE, TAB]),
     ],
 )
 def test_each_answer_records_the_right_decisions(config, export, terminal, typed, skipped):
@@ -216,7 +745,7 @@ def test_each_answer_records_the_right_decisions(config, export, terminal, typed
     code, screen = answer(config, typed + "\n")
     assert code == 0
     assert decisions(config) == {key: "skipped" if key in skipped else "approved" for key in LISTED}
-    assert f"Recorded: {6 - len(skipped)} approved, {len(skipped)} skipped." in screen
+    assert f"Recorded: {4 - len(skipped)} approved, {len(skipped)} skipped." in screen
     rows = [json.loads(line) for line in approvals_file(config).read_text().split("\n") if line]
     assert {row["answer"] for row in rows} == {" ".join(typed.lower().split())}
     assert {row["at"] for row in rows} == {"2026-10-08T13:00:00Z"}
@@ -239,7 +768,7 @@ def test_under_the_export_the_review_leaves_out_the_hand_run_steps(config, expor
         config, Typed("all\n"), screen, now=T0 + timedelta(hours=1), under_export=True
     )
     assert code == 0
-    assert "Recorded: 6 approved, 0 skipped." in screen.getvalue()
+    assert "Recorded: 4 approved, 0 skipped." in screen.getvalue()
     assert HAND_RUN not in screen.getvalue()
     assert "The next /slack-export reads" not in screen.getvalue()
     assert set(decisions(config).values()) == {"approved"}  # recorded as by hand
@@ -277,7 +806,7 @@ def test_no_answer_approves_nothing_and_the_items_stay_on_the_list(config, expor
     assert code == 0
     assert "No answer, so nothing was recorded." in screen
     assert not approvals_file(config).exists()
-    assert len(items(answer(config, "\n")[1])) == 6
+    assert len(items(answer(config, "\n")[1])) == 4
     build(config)
     assert {log(config)[key]["state"] for key in LISTED} == {"new"}
 
@@ -366,12 +895,12 @@ def test_another_review_while_the_list_is_shown_records_nothing(config, export, 
     export()
 
     def another_review():
-        approvals.record(approvals_file(config), [(SHEET, "skipped")], "none", T0)
+        approvals.record(approvals_file(config), [(DRIVE, "skipped")], "none", T0)
 
     code, _ = answer(config, "all\n", meanwhile=another_review)
     assert code == 1
     assert "Something changed while the list was shown" in capsys.readouterr().err
-    assert decisions(config) == {SHEET: "skipped"}
+    assert decisions(config) == {DRIVE: "skipped"}
 
 
 def test_a_withdrawal_while_the_withdraw_list_is_shown_records_nothing(
@@ -605,13 +1134,13 @@ def test_a_source_with_no_link_left_in_any_latest_read_isnt_listed(
     config, export, terminal, tmp_path
 ):
     # Must refuse 10: no link, then link, then no link.
-    without = edited(tmp_path, "references_channel.txt", SHEET_LINK, "the sheet")
+    without = edited(tmp_path, "references_channel.txt", DRIVE_LINK, "the recording")
     export(T0, without)
     export(T0 + timedelta(days=1))
     export(T0 + timedelta(days=2), without)
     _, screen = answer(config, "\n")
-    assert len(items(screen)) == 5
-    assert "FAKE-SHEET" not in screen
+    assert len(items(screen)) == 3
+    assert "FAKE-FILE" not in screen
 
 
 # Withdraw
@@ -620,10 +1149,10 @@ def test_a_source_with_no_link_left_in_any_latest_read_isnt_listed(
 def test_a_withdrawn_canvas_isnt_read_from_the_next_run_or_asked_about_again(
     config, export, terminal, slack_hook
 ):
-    # Must refuse 11. Approved, sorted by key: a) to d) the Google files, e) and f) canvases.
+    # Must refuse 11. Approved, sorted by key: a) and b) the Google files, c) and d) canvases.
     export()
     answer(config, "all\n")
-    code, screen = answer(config, "e\n", "withdraw")
+    code, screen = answer(config, "c\n", "withdraw")
     assert code == 0
     assert "collected stays in your data folder for now" in screen
     assert "Withdrawn: 1. diffdata stops reading them from the next /slack-export," in screen
@@ -635,7 +1164,7 @@ def test_a_withdrawn_canvas_isnt_read_from_the_next_run_or_asked_about_again(
     build(config)
     assert log(config)[TEAM_NOTES]["state"] == "withdrawn"
     assert answer(config, "\n")[1] == "Nothing is waiting for review.\n"
-    assert len(items(answer(config, "\n", "withdraw")[1])) == 5
+    assert len(items(answer(config, "\n", "withdraw")[1])) == 3
 
 
 def test_withdrawing_a_canvas_also_listed_in_config_says_to_remove_it_there(
@@ -644,11 +1173,11 @@ def test_withdrawing_a_canvas_also_listed_in_config_says_to_remove_it_there(
     export()
     answer(config, "all\n")
     listed_too = replace(config, slack_canvases=(CANVAS, "F00000014"))
-    code, screen = answer(config, "f\n", "withdraw", settings=listed_too)
+    code, screen = answer(config, "d\n", "withdraw", settings=listed_too)
     assert code == 0
-    assert "f) Slack canvas · ID F00000014" in screen and "· also listed in config.toml" in screen
+    assert "d) Slack canvas · ID F00000014" in screen and "· also listed in config.toml" in screen
     assert decisions(config)[TAB] == "withdrawn"  # still recorded
-    assert "Also listed in slack_canvases in config.toml: f." in screen
+    assert "Also listed in slack_canvases in config.toml: d." in screen
     begin(listed_too, [f"example-channel={CHANNEL}"], now=LATER)
     assert "F00000014" in open_run(config.data_dir).canvases  # config.toml is its own opt-in
 
@@ -790,7 +1319,7 @@ def test_an_approvals_file_diffdata_cant_read_is_never_written(
 ):
     # Must refuse 13: review and withdraw refuse, so no earlier skip or withdrawal is lost.
     export()
-    answer(config, "all but e\n")
+    answer(config, "all but c\n")
     with approvals_file(config).open("a") as f:
         f.write(damage + "\n")
     before = approvals_file(config).read_bytes()
@@ -843,8 +1372,8 @@ def test_withdraw_works_when_diffdata_cant_read_the_reference_log(config, export
     damage_the_reference_log(config)
     code, screen = answer(config, "all\n", "withdraw")
     assert code == 0
-    assert "Withdrawn: 6." in screen
-    assert len(items(screen)) == 6
+    assert "Withdrawn: 4." in screen
+    assert len(items(screen)) == 4
     assert TAB.removeprefix("slack-file:") in screen
     assert set(decisions(config).values()) == {"withdrawn"}
 
@@ -864,13 +1393,13 @@ def test_the_latest_decision_wins(tmp_path):
 def test_the_build_says_how_many_are_waiting_with_counts_only(config, export, terminal):
     # Must refuse 14.
     report = export()
-    assert "6 canvas(es) or Google file(s) are waiting for review." in report
+    assert "4 canvas(es) or Google file(s) are waiting for review." in report
     assert "uv run diffdata consent review" in report
     answer(config, "all but b\n")
     report = build(config)
     assert "waiting for review" not in report
     states = {key: entry["state"] for key, entry in log(config).items() if key in LISTED}
-    assert states == {key: "declined" if key == SHEET else "approved" for key in LISTED}
+    assert states == {key: "declined" if key == DRIVE else "approved" for key in LISTED}
     for private in PRIVATE:
         assert private not in report
 
@@ -889,11 +1418,11 @@ def test_a_crafted_title_cant_pose_as_another_item(config, export, terminal):
     path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
     _, screen = answer(config, "\n")
     lines = items(screen)
-    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)", "e)", "f)"]
-    assert lines[4].startswith(
-        'e) Slack canvas · ID F00000013, with no link in the saved data · "Team notes b) '
+    assert [line[:2] for line in lines] == ["a)", "b)", "c)", "d)"]
+    assert lines[2].startswith(
+        'c) Slack canvas · ID F00000013, with no link in the saved data · "Team notes b) '
     )
-    assert "FAKE-OTHER-0001" not in "".join(lines[:4] + lines[5:])
+    assert "FAKE-OTHER-0001" not in "".join(lines[:2] + lines[3:])
     assert "\x1b" not in screen and "\u202e" not in screen and "\u2028" not in screen
 
 
@@ -943,11 +1472,11 @@ def test_a_title_that_wraps_at_the_windows_edge_cant_start_a_line_like_an_item(
             entry["title"] = padding + " " + fake
     path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
     screen = answer(config, "\n")[1]
-    assert [line[:2] for line in items(screen)] == ["a)", "b)", "c)", "d)", "e)", "f)"]
+    assert [line[:2] for line in items(screen)] == ["a)", "b)", "c)", "d)"]
     block = screen.split("\n")
     block = block[block.index(items(screen)[0]) :]
     block = block[: block.index("")]  # the items, down to the blank line after them
-    assert all(re.match(r"[a-f]\) |    \S", line) for line in block)
+    assert all(re.match(r"[a-d]\) |    \S", line) for line in block)
     assert all(shown_width(line) < width for line in block)
     # The real link is all there, split only across indented lines.
     joined = "".join(line.removeprefix("    ") for line in block)
