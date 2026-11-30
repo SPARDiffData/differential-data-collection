@@ -1253,3 +1253,33 @@ def test_an_export_is_saved_when_the_current_text_came_only_from_a_revision(tmp_
     again = part_of_doc(True, False, {"2": CURRENT})
     assert fetch_outcome(tmp_path, again, LATER) == google_fetch.NO_CHANGELOG
     assert "export.txt" in fetches(tmp_path)[-1].files
+
+
+# #172: only `diffdata export` shows less
+
+
+def test_the_hand_run_fetch_keeps_its_full_report(tmp_path, monkeypatch, capsys):
+    google = fake()
+    google.fail = {"/revisions/load": [403]}
+    report = run(tmp_path, google)
+    assert report.clean is True  # so the export may show one line
+    monkeypatch.setattr(cli, "load_config", lambda: config_for(tmp_path, DOC))
+    monkeypatch.setattr(cli.google_fetch, "collect", lambda config: report)
+    assert cli.main(["collect", "google-docs"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("1 doc(s) to fetch (1 listed, 0 approved at review): 0 with new")
+    assert "Entry 1: no whole changelog, so it has no suggestions yet." in out
+    assert "the changelog is tried again on the next run." in out and "\nBuilt 1 doc(s):" in out
+
+
+@pytest.mark.parametrize("problem", ["none", "not found", "a Sheet", "approvals", "nothing"])
+def test_must_refuse_172_1_a_fetch_is_clean_only_if_no_doc_was_left_out_or_unread(
+    tmp_path, problem
+):
+    listed = {"not found": (DOC, OTHER), "a Sheet": (DOC, SHEET), "nothing": ()}
+    if problem == "a Sheet":
+        log_types(tmp_path, **{SHEET: "google-sheet"})
+    if problem == "approvals":
+        (tmp_path / "approvals.jsonl").write_text("not JSON\n", encoding="utf-8")
+    report = fetch_all(tmp_path, fake(), *listed.get(problem, (DOC,)))
+    assert report.clean is (problem == "none")

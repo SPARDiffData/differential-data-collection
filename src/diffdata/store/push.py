@@ -670,9 +670,12 @@ def stopped(e: Exception) -> str:
 
 class Report(str):
     """The push's report. `complete` is True when every passed copy was sent (or was in the
-    store already): only then does `diffdata push` offer clean-history (#150, D8)."""
+    store already): only then does `diffdata push` offer clean-history (#150, D8). `short` is
+    what `diffdata export` shows instead: it also has every copy not sent, and the label (#172,
+    must-refuse 1 and 2)."""
 
     complete: bool = False
+    short: str = ""
 
 
 def manifest_digest(data: Path) -> str | None:
@@ -807,17 +810,28 @@ def push(
         f"{added} scrubbed copy(ies) added to the store, and {skipped} skipped because the store "
         "already had a file by that name, which holds the copy's content hash."
     ]
+    not_sent = []  # in both reports
     if held := len(manifest["held_back"]):
-        report.append(f"{held} copy(ies) the scrub held back were not sent.")
+        not_sent.append(f"{held} copy(ies) the scrub held back were not sent.")
     if undated:
-        report.append(
+        not_sent.append(
             f"{undated} canvas or doc copy(ies) had no last_changed date and were not sent."
         )
+    report += not_sent
     report.append(
         "These copies are marked not approved for release, and went to the not-approved part of "
         "your team's folder, which consumers are never given."
     )
     report.append(kept)
     done = Report("\n".join(report))
+    done.short = "\n".join(
+        [
+            f"{added} {'copy' if added == 1 else 'copies'} added, {skipped} already there.",
+            *not_sent,
+            "These copies are not approved for release. They're in the not-approved part of "
+            "your team's folder, which consumers are never given.",
+            f"Upload record: {local_record}",
+        ]
+    )
     done.complete = not undated  # an undated canvas or doc is a passed copy that wasn't sent
     return done

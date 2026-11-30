@@ -255,6 +255,7 @@ def test_a_held_back_copy_is_never_sent_even_if_its_file_is_there(tmp_path):
     sent = [k for k in opener.store.objects if "/pushes/" not in k]
     assert sent == [f"{PREFIX}/slack/2026-01-05/CFAKE0001.{sha(DAY_TEXT)[:16]}.md"]
     assert "1 copy(ies) the scrub held back were not sent" in report
+    assert "1 copy(ies) the scrub held back were not sent." in report.short  # #172, item 1
     (record,) = records(opener.store)
     assert "held_back" not in record
     assert "why" not in json.dumps(record)
@@ -291,6 +292,7 @@ def test_a_canvas_copy_with_no_date_is_left_out_and_counted(tmp_path):
     report = push(config(tmp_path), opener)
     assert not any("slack-canvas" in k for k in opener.store.objects)
     assert "1 canvas or doc copy(ies) had no last_changed date" in report
+    assert "had no last_changed date and were not sent." in report.short  # #172, item 1
     assert report.complete is False  # a passed copy wasn't sent: no clean-history offer (#150)
 
 
@@ -331,6 +333,23 @@ def test_a_push_that_sends_every_passed_copy_is_complete(tmp_path):
     make_scrub(tmp_path, {DAY: DAY_TEXT, CANVAS: CANVAS_TEXT})
     report = push(config(tmp_path), Opener())
     assert report.complete is True
+
+
+def test_must_refuse_172_2_the_exports_push_text_keeps_the_label_and_the_record(data):
+    opener = Opener()
+    for first in ("3 copies added, 0 already there.", "0 copies added, 3 already there."):
+        before = set((data / "pushes").glob("*.json"))
+        report = push(config(data), opener)
+        (record,) = set((data / "pushes").glob("*.json")) - before
+        assert report.short.splitlines() == [
+            first,
+            "These copies are not approved for release. They're in the not-approved part of "
+            "your team's folder, which consumers are never given.",
+            f"Upload record: {record}",
+        ]
+        # Pushed by hand, it keeps its full report.
+        assert "which holds the copy's content hash." in report
+        assert f"This push's record is in pushes/{record.name} in your data folder." in report
 
 
 # [store] settings

@@ -130,6 +130,13 @@ A possible secret ([secret?]) is listed by copy only, never by its value. It sta
 either way; look at the original if you need to know what it was."""
 
 
+class Report(str):
+    """The scrub's report. `short` is what `diffdata export` shows instead: it also has every
+    problem and warning (#172, must-refuse 1 and 2)."""
+
+    short: str = ""
+
+
 class ScrubError(Exception):
     """The scrub can't go ahead. The message names no person and quotes no text."""
 
@@ -214,7 +221,7 @@ def sources(config: Config, opted: OptedIn | None = None) -> tuple[list[Source],
     return found, skipped
 
 
-def scrub(config: Config) -> str:
+def scrub(config: Config) -> Report:
     """Make every scrubbed copy, all or nothing. Returns the report, which gives counts only."""
     data = config.data_dir
     if not data.is_dir():
@@ -268,7 +275,7 @@ def saved_left_out(config: Config) -> tuple[dict[str, set[str]], dict[str, tuple
     return late, held_after, left_out_stamp(set(config.slack_opted_out), late, held_after)
 
 
-def make_copies(config: Config, earlier: bool) -> str:
+def make_copies(config: Config, earlier: bool) -> Report:
     data = config.data_dir
     opted_out = set(config.slack_opted_out)
     stores = sorted((slack_dir(data) / "store").glob("*/messages.jsonl"))
@@ -400,32 +407,44 @@ def make_copies(config: Config, earlier: bool) -> str:
     ]
     if flags:
         report.append(f"What was flagged is in {PRIVATE}/{FLAGS} in your data folder.")
+    problems = []  # in both reports
     if held:
-        report.append(
+        problems.append(
             f"{len(held)} copy(ies) held back, with no file written: see "
             f"{SCRUBBED}/manifest.json for why."
         )
     if left_out:
-        report.append(
+        problems.append(
             f"{left_out} Google Doc comment(s) or reply(ies) by people who opted out were left out."
         )
     if skipped:
-        report.append(
+        problems.append(
             f"{skipped} clean copy(ies) skipped: canvases or docs not listed in config.toml "
             "or approved at review now, or from a source the scrub doesn't know."
         )
     if not opted.approvals_read:
-        report.append(
+        problems.append(
             "Couldn't read the approvals file next to config.toml, so only the canvases and "
             "docs listed in config.toml got a copy."
         )
+    report += problems
     report.append(f"The people list has {len(people.people)} people, {new} of them new.")
     report.append(
         "These copies are not approved for release: names of people who aren't in the "
         "people list, and links that open the original, aren't checked yet. Read your "
         "copies before you push."
     )
-    return "\n".join(report)
+    done = Report("\n".join(report))
+    done.short = "\n".join(
+        [
+            f"{len(copies)} {'copy' if len(copies) == 1 else 'copies'}, {len(flags)} "
+            f"{'flag' if len(flags) == 1 else 'flags'}. These copies are not approved for release.",
+            *problems,
+            "The scrub can miss names of people who aren't in the people list, and links that "
+            "open the original.",
+        ]
+    )
+    return done
 
 
 def read_comments(data: Path, found: list[Source]) -> dict[str, list[dict] | None]:

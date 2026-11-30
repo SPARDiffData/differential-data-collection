@@ -92,6 +92,12 @@ NO_PERMISSION = "no permission"
 OTHER_FAILURE = "failed for another reason"
 LEFT = "left for a later export"
 NOT_GOOGLE_DOCS = {"google-sheet", "google-slides"}
+# The build's counts that aren't about a problem. Any other, such as one added later, means
+# the build isn't clean (#172, must-refuse 1). "empty" includes docs never read, also ones
+# withdrawn since, and isn't in the report: the export checks that each doc has a copy.
+CLEAN_COUNTS = {"docs", "fetches", "versions", "events", "written", "empty"} | {
+    f"history: {kind}" for kind in ("changelog", "revisions", "snapshots")
+}
 APPROVALS_UNREADABLE = (
     "Couldn't read the approvals file next to config.toml, so only the docs listed in "
     "google_docs were used. Approved docs are fetched once it can be read again."
@@ -106,6 +112,14 @@ class FetchError(Exception):
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
         self.status = status
+
+
+class Report(str):
+    """A report. `clean` is True only when every doc was read, the build had no problem, and
+    the only thing to say about a doc is that its whole changelog couldn't be had: only then
+    may `diffdata export` show less (#172, must-refuse 1)."""
+
+    clean: bool = False
 
 
 class SameHostRedirects(urllib.request.HTTPRedirectHandler):
@@ -556,26 +570,28 @@ def collect(
     only: Iterable[str] | None = None,
     outcomes: dict[str, str] | None = None,
     picked: Callable[[str], bool | None] = lambda doc_id: None,
-) -> str:
+    problems: list[str] | None = None,
+) -> Report:
     """Fetch the listed or approved docs, then build. Returns the report: counts, and each
     doc's place in the list or letter at review. `only`: fetch just these of them, when the
     caller has already kept to the limit. `outcomes`: gets what happened to each doc, by ID,
     as it happens, so what was read is still known if the sign-in stops working partway.
-    `picked`: whether a doc was picked, if there was a sign-in this time."""
+    `picked`: whether a doc was picked, if there was a sign-in this time. `problems`: gets
+    each line about a problem, as it happens, so none is lost if this stops partway (#172)."""
     wanted = to_fetch(config)
-    problems = [] if wanted.approvals_read else [APPROVALS_UNREADABLE]
+    problems = [] if problems is None else problems
+    if not wanted.approvals_read:
+        problems.append(APPROVALS_UNREADABLE)
     if wanted.not_docs:
         problems.append(
             f"{len(wanted.not_docs)} file(s) left out: {NOT_A_DOC} (a Sheet or Slides file)."
         )
     if not wanted.docs:
-        return "\n".join(
-            [
-                f"No Google Docs are listed under google_docs in {config.path} or approved "
-                "at review, so nothing was fetched.",
-                *problems,
-            ]
+        nothing = (
+            f"No Google Docs are listed under google_docs in {config.path} or approved "
+            "at review, so nothing was fetched."
         )
+        return Report("\n".join([nothing, *problems]))
     if only is None:
         docs = first_docs(config.data_dir, wanted.docs)
         if left := len(wanted.docs) - len(docs):
@@ -584,10 +600,11 @@ def collect(
         chosen = set(only)
         docs = [doc for doc in wanted.docs if doc[0] in chosen]
         if not docs:
-            return "None of these docs are listed or approved now, so nothing was fetched."
+            return Report("None of these docs are listed or approved now, so nothing was fetched.")
     outcomes = {} if outcomes is None else outcomes
     listed = set(config.google_docs)
     counts: Counter = Counter()
+    clean = not problems
     try:
         google = Google(token or google_signin.access_token(), opener, pause)
         now = now or datetime.now(UTC)
@@ -599,12 +616,15 @@ def collect(
             outcome, found = fetch_one(google, config.data_dir, doc_id, now)
             outcomes[doc_id] = outcome
             counts[outcome] += 1
+            # A missing whole changelog has one line of its own. Any other line is a problem.
+            clean &= result_of(outcome, None) == READ and len(found) == (outcome == NO_CHANGELOG)
             problems += [f"{name}: {problem}" for problem in found]
             if result := unread(outcome, picked(doc_id), doc_id in listed):
                 problems.append(f"{name}: {result}")
     except google_signin.SignInError:
-        if counts:  # what was read before the sign-in stopped working is still built
-            build_report(config)
+        # What was read before the sign-in stopped working is still built.
+        if counts and not (built := build_report(config)).clean:
+            problems.append(built)
         raise
     in_list = sum(doc_id in listed for doc_id, _ in docs)
     failed = counts[FAILED] + counts[UNCONFIRMED] + counts[NO_TEXT]
@@ -616,7 +636,10 @@ def collect(
         f"{counts.total() - done} couldn't be read.",
         *problems,
     ]
-    return "\n".join([*report, build_report(config)])
+    built = build_report(config)
+    done = Report("\n".join([*report, built]))
+    done.clean = clean and built.clean
+    return done
 
 
 def fetch_one(google: Google, data: Path, doc_id: str, now: datetime) -> tuple[str, list[str]]:
@@ -667,7 +690,7 @@ def unread(outcome: str, picked: bool | None, listed: bool) -> str | None:
     )
 
 
-def build_report(config: Config) -> str:
+def build_report(config: Config) -> Report:
     """Write every fetched doc in the shared format. Returns counts only."""
     counts = google_doc.build(config.data_dir)
     lines = [
@@ -680,4 +703,6 @@ def build_report(config: Config) -> str:
         )
     other = {"failed": "failed to build", "skipped": "skipped", "unfinished fetches": "unfinished"}
     lines += [f"{counts[key]} {name}." for key, name in other.items() if counts[key]]
-    return "\n".join(lines)
+    done = Report("\n".join(lines))
+    done.clean = not any(count for key, count in counts.items() if key not in CLEAN_COUNTS)
+    return done
