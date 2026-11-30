@@ -686,12 +686,15 @@ class GoogleStep:
         (must-refuse 1)."""
         config = load_config()
         found = google_fetch.to_fetch(config)
+        self.clean &= found.approvals_read
         wanted = {doc for doc, _ in found.docs}
         return config, [doc for doc in self.chosen if doc in wanted], found
 
     def choose(self) -> None:
         config = load_config()
-        docs = google_fetch.first_docs(config.data_dir, google_fetch.to_fetch(config).docs)
+        found = google_fetch.to_fetch(config)
+        self.clean &= found.approvals_read
+        docs = google_fetch.first_docs(config.data_dir, found.docs)
         self.chosen = [doc for doc, _ in docs]
 
     def sign_in(self, need: list[str], say: Say) -> tuple[list[str], frozenset[str]] | None:
@@ -704,6 +707,7 @@ class GoogleStep:
         if count := len(found.unsure & set(docs)):
             say(google_fetch.unsure_note(count))
         self.signed = google_signin.sign_in(docs)
+        self.clean &= not self.signed.others
         say(self.signed.report)
         return docs, self.signed.picked
 

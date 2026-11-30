@@ -2,6 +2,7 @@
 a fake Google and sign-in. What it reports must match what the scrub will use. Every value
 is made up; no network."""
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -441,6 +442,25 @@ def over_the_limit(step, tmp_path, monkeypatch):
     step.picks = [{DOC}]
 
 
+def an_extra_file(step, tmp_path, monkeypatch):
+    real = export.google_signin.sign_in
+    monkeypatch.setattr(export.google_signin, "sign_in", lambda docs: replace(real(docs), others=1))
+
+
+def approvals_unread_once(call):
+    def change(step, tmp_path, monkeypatch):
+        real, calls = export.google_fetch.to_fetch, []
+
+        def to_fetch(config):
+            calls.append(1)
+            found = real(config)
+            return found._replace(approvals_read=False) if len(calls) == call else found
+
+        monkeypatch.setattr(export.google_fetch, "to_fetch", to_fetch)
+
+    return change
+
+
 def unknown_build_count(step, tmp_path, monkeypatch):
     real = export.google_fetch.google_doc.build
 
@@ -516,6 +536,9 @@ PROBLEMS = {
     "an unfinished fetch": (unfinished_fetch, [], "1 unfinished."),
     "no copy to scrub": (empty_copy, [], "Fetched, but with no copy to scrub or push: 1"),
     "an empty doc": (empty_doc, [], "Fetched, but with no copy to scrub or push: 1"),
+    "an extra file sent back": (an_extra_file, [], "Google also sent back 1 other file(s)"),
+    "approvals unread when choosing": (approvals_unread_once(1), [], "  read: 2"),
+    "approvals unread before signing in": (approvals_unread_once(2), [], "  read: 2"),
     "a new kind of count": (unknown_build_count, [], "  read: 2"),
     "an unknown report": (unknown_report, [], "  read: 2"),
 }
@@ -534,6 +557,18 @@ def test_must_refuse_172_1_every_problem_with_a_doc_still_shows_in_full(
     assert "doc(s) to fetch (0 listed," in text and "Built " in text  # collect()'s own report
     assert "Google files listed or approved:" in text and "  read: " in text
     assert "Google Docs: " not in text
+
+
+def test_must_refuse_172_1_a_doc_left_for_later_that_has_a_copy_still_shows(
+    step, tmp_path, monkeypatch
+):
+    all_read(step, tmp_path, DOC, OTHER)
+    step.run("")
+    assert step.copies() == {DOC, OTHER}
+    monkeypatch.setattr(export.google_signin, "LIMIT", 1)
+    results = step.run("")
+    assert "  left for a later export: 1" in results
+    assert "Google Docs: " not in "\n".join(step.said)
 
 
 def test_must_refuse_172_1_a_first_fetchs_warning_stays_after_a_clean_retry(step, tmp_path):

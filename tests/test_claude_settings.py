@@ -253,7 +253,10 @@ def test_must_refuse_4_under_the_export_only_the_closing_words_change():
     assert "uv run" not in last and "consent" not in last
     # Claude still never runs the review, under the export or not.
     assert "**Never run it yourself.**" in body
-    assert "Under the export, say only that they decide in the review" in body
+    assert (
+        "always tell the user how many. Under the export, then say that they decide in the review"
+        in body
+    )
 
 
 def test_slack_export_reads_canvases_but_cant_write_them():
