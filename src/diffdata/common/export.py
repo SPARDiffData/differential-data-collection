@@ -9,7 +9,8 @@ It runs in the producer's own terminal, in this order:
      review. They stop when no new canvas waits, after 3 rounds, or when the producer types
      stop. Then one Google step for every doc listed or approved (#167): one sign-in, whose
      picker shows only those docs, and the fetch; then, if some weren't picked, one offer to
-     sign in again. It ends with how many docs had each result. The last round doesn't skip
+     sign in again. It ends with one line if every doc was read and nothing went wrong, else
+     every report and how many docs had each result (#172). The last round doesn't skip
      it, but stop does: no more canvases, sign-in or fetch, and the scrub comes next, with
      what's collected and approved so far (#165). Without a Google client in ~/.diffdata/, or
      when the sign-in or fetch fails, it says so and goes on. A doc with no clean copy saved
@@ -569,6 +570,11 @@ def exported_since_push(data: Path) -> bool:
     return max(built, default="") > max(pushed, default="")
 
 
+def heading(name: str, say: Say) -> None:
+    """A step's name. No numbers: a step can repeat or be skipped (#172)."""
+    say(f"\n== {name} ==")
+
+
 def fresh(ask: Ask, question: str) -> str:
     """The answer, typed after the question shows: anything pasted ahead is dropped first."""
     drop_typed_ahead()
@@ -594,8 +600,9 @@ def slack(
     prompt = "/slack-export test" if test else "/slack-export"
     started = slack_inbox.utc_iso(datetime.now(UTC))
     preflight(lambda _: None)  # again: config.toml may have changed while a question waited
+    heading("Slack test run" if test else "Slack export", say)
     say(
-        f"\nClaude Code opens now and runs {prompt}. When it has finished, it closes and you "
+        f"Claude Code opens now and runs {prompt}. When it has finished, it closes and you "
         "come back here. If it doesn't close by itself, type /exit.\n"
         "Claude Code may ask you to sign in the first time. Use the same Claude account as your "
         "Claude app: your Slack connector is on that account."
@@ -613,6 +620,7 @@ def slack(
             f"\n{what} didn't finish, so the export stops here. Nothing was uploaded. Claude's "
             f"last message {where}says why: send it to the project team as it is."
         )
+        heading("Claude's session history", say)
         drop_typed_ahead()
         history.offer(ask, say, data=data)  # its own typed yes and refusals (must-refuse 5)
         raise Stop(f"stopped. {AGAIN}")
@@ -651,6 +659,16 @@ class GoogleStep:
     results: dict[str, str] = field(default_factory=dict, repr=False)  # each doc's newest
     # Those whose fetch got text that couldn't be confirmed as current.
     unconfirmed: set[str] = field(default_factory=set, repr=False)
+    # Those whose newest fetch read them, but without their whole changelog.
+    no_changelog: set[str] = field(default_factory=set, repr=False)
+    # Reports not shown yet, because nothing has gone wrong so far (#172).
+    held: list[str] = field(default_factory=list, repr=False)
+    clean: bool = True  # False once anything goes wrong, or may have
+
+    def show_held(self, say: Say) -> None:
+        held, self.held = self.held, []
+        for report in held:
+            say(report)
 
     def was_picked(self, doc: str) -> bool | None:
         """Whether the newest sign-in picked this doc. None if there was none, or it didn't
@@ -668,12 +686,15 @@ class GoogleStep:
         (must-refuse 1)."""
         config = load_config()
         found = google_fetch.to_fetch(config)
+        self.clean &= found.approvals_read
         wanted = {doc for doc, _ in found.docs}
         return config, [doc for doc in self.chosen if doc in wanted], found
 
     def choose(self) -> None:
         config = load_config()
-        docs = google_fetch.first_docs(config.data_dir, google_fetch.to_fetch(config).docs)
+        found = google_fetch.to_fetch(config)
+        self.clean &= found.approvals_read
+        docs = google_fetch.first_docs(config.data_dir, found.docs)
         self.chosen = [doc for doc, _ in docs]
 
     def sign_in(self, need: list[str], say: Say) -> tuple[list[str], frozenset[str]] | None:
@@ -686,6 +707,7 @@ class GoogleStep:
         if count := len(found.unsure & set(docs)):
             say(google_fetch.unsure_note(count))
         self.signed = google_signin.sign_in(docs)
+        self.clean &= not self.signed.others
         say(self.signed.report)
         return docs, self.signed.picked
 
@@ -694,25 +716,42 @@ class GoogleStep:
         Each result is worked out now, with this sign-in's picks, so a later pick never
         changes it. A doc this doesn't get to counts as failed."""
         outcomes = dict.fromkeys(docs, google_fetch.FAILED)
+        problems: list[str] = []
         try:
             config = load_config()
-            say(google_fetch.collect(config, only=docs, outcomes=outcomes, picked=self.was_picked))
+            report = google_fetch.collect(
+                config, only=docs, outcomes=outcomes, picked=self.was_picked, problems=problems
+            )
+            self.clean &= getattr(report, "clean", False) is True
+            self.held.append(report)
+            if not self.clean:
+                self.show_held(say)
+        except Exception:  # it stopped partway, with no report (#172, must-refuse 1)
+            self.clean = False
+            self.show_held(say)
+            for problem in problems:
+                say(problem)
+            raise
         finally:
             for doc, outcome in outcomes.items():
                 self.results[doc] = google_fetch.result_of(outcome, self.was_picked(doc))
             found = {d for d, o in outcomes.items() if o == google_fetch.UNCONFIRMED}
             self.unconfirmed = (self.unconfirmed - set(outcomes)) | found
+            found = {d for d, o in outcomes.items() if o == google_fetch.NO_CHANGELOG}
+            self.no_changelog = (self.no_changelog - set(outcomes)) | found
 
 
 class QuestionEnded(EOFError):
     """Ctrl+D (Ctrl+Z then Enter on Windows) at a question. Not any other EOFError."""
 
 
-def keep_going(step: Callable[[], object], say: Say) -> None:
+def keep_going(step: Callable[[], object], say: Say) -> bool:
     """Run part of the Google step. If it fails, that's said, and the export goes on (#165).
-    What was already read stays read. Only a question that was ended stops the export."""
+    What was already read stays read. Only a question that was ended stops the export.
+    Returns whether it worked."""
     try:
         step()
+        return True
     except QuestionEnded:
         raise
     except google_signin.SignInError as e:  # its message never holds the token or an ID
@@ -720,6 +759,7 @@ def keep_going(step: Callable[[], object], say: Say) -> None:
     except Exception as e:
         # Its message could hold a path, and so a doc's ID, so only its type is shown.
         say(f"The Google step stopped on {type(e).__name__}.\n{GOOGLE_FAILED}")
+    return False
 
 
 def fetch_google(step: GoogleStep, say: Say) -> None:
@@ -778,6 +818,7 @@ def collect_docs(ask: Ask, say: Say) -> GoogleStep:
     step.choose()
     if not step.chosen:
         return step
+    heading("Google Docs", say)
     if (why := google_client_missing()) is not None:
         say(why)
         return step
@@ -789,15 +830,36 @@ def collect_docs(ask: Ask, say: Say) -> GoogleStep:
     if answer == "stop":
         say("No Google sign-in or fetch. Next: the scrub, with what's collected so far.")
         return step
-    keep_going(lambda: fetch_google(step, say), say)
-    keep_going(lambda: offer_retry(step, ask, say), say)
+    for part in (lambda: fetch_google(step, say), lambda: offer_retry(step, ask, say)):
+        if not keep_going(part, say):
+            step.clean = False
     return step
 
 
 def say_results(step: GoogleStep, say: Say) -> None:
+    """One line if every file was read and nothing went wrong. Otherwise, or if counting
+    stops partway, every report and result (#172, must-refuse 1)."""
+    lines: list[str] = []
+    short = None
+    try:
+        short = count_results(step, lines.append)
+    finally:
+        if short is None:
+            step.show_held(say)
+            if lines and not step.chosen:  # collect_docs() didn't show it
+                heading("Google Docs", say)
+            for line in lines:
+                say(line)
+    if short is not None:
+        say(short)
+
+
+def count_results(step: GoogleStep, say: Say) -> str | None:
     """How many of the files listed or approved now had each result in this export. For
     those not read, how many have a copy from an earlier fetch: the clean copies the scrub
-    will use, not the newest fetch, which may only say a doc couldn't be read (#167)."""
+    will use, not the newest fetch, which may only say a doc couldn't be read (#167).
+    Returns the one line to show instead, only if all of this is known: there was a fetch,
+    nothing went wrong, and it read exactly these files, each with a copy to scrub."""
     config = load_config()
     wanted = google_fetch.to_fetch(config)
     docs = [doc for doc, _ in wanted.docs]
@@ -805,7 +867,7 @@ def say_results(step: GoogleStep, say: Say) -> None:
     if not wanted.approvals_read:
         say(google_fetch.APPROVALS_UNREADABLE)
     if not files:
-        return
+        return None
     results = {doc: google_fetch.NOT_A_DOC for doc in wanted.not_docs}
     for doc in docs:
         waits = step.chosen and doc not in step.chosen
@@ -844,6 +906,13 @@ def say_results(step: GoogleStep, say: Say) -> None:
             f"Fetched, but with no copy to scrub or push: {len(empty)} (an empty doc, or one "
             "that couldn't be built)."
         )
+    well = step.clean and step.held and wanted.approvals_read and files <= copies
+    if not (well and files == read == set(step.results)):
+        return None
+    short = f"Google Docs: {len(read)} of {len(files)} read."
+    if count := len(read & step.no_changelog):
+        short += f" {count} {'has' if count == 1 else 'have'} no full edit history."
+    return short
 
 
 def rounds(config, claude: Claude, command: list[str], ask: Ask, say: Say) -> None:
@@ -863,7 +932,7 @@ def collect_canvases(config, claude: Claude, command: list[str], ask: Ask, say: 
     data = config.data_dir
     tried: set[str] = set()
     for number in range(ROUNDS + 1):
-        say("\nThe review:")
+        heading("Review", say)
         ask_review(config, ask, say)
         canvases = set(approvals.approved_canvases(config) or ())
         canvases -= references.canvases_read(data) | tried
@@ -905,6 +974,7 @@ def preflight(say: Say):
 
 
 def steps(ask: Ask, say: Say, claude: Claude) -> int:
+    heading("Checks", say)
     config = preflight(say)
     data = config.data_dir
     command = claude_command()
@@ -922,14 +992,15 @@ def steps(ask: Ask, say: Say, claude: Claude) -> int:
     rounds(config, claude, command, ask, say)
     # 5: scrub, rebuilt first if the opt-out list changed since the build. Read again: each
     # /slack-export's start fetches the team's list too.
+    heading("Scrub", say)
     config = load_config()
     if scrub_run.saved_left_out(config)[2] != slack_inbox.applied_stamp(data):
         say(slack_export.build(config))
-    say("\nScrubbing:")
-    say(scrub_run.scrub(config))
+    scrubbed = scrub_run.scrub(config)
+    say(getattr(scrubbed, "short", "") or scrubbed)
     say(
-        f"Read the copies in {data / scrub_run.SCRUBBED} before you push, and what to check in "
-        f"{data / scrub_run.PRIVATE / scrub_run.FLAGS}."
+        f"Read the copies:  {data / scrub_run.SCRUBBED}\n"
+        f"Check this too:   {data / scrub_run.PRIVATE / scrub_run.FLAGS}"
     )
     # 6: push, after a push typed for this scrub (item 3).
     answered = store_push.manifest_digest(data)
@@ -940,11 +1011,13 @@ def steps(ask: Ask, say: Say, claude: Claude) -> int:
     ):
         say(f"Nothing was sent. {AGAIN}")
         return 0
+    heading("Push", say)
     # Read again: an opt-out added while the question waited makes push refuse these copies.
     report = store_push.push(load_config(), answered=answered)
-    say(report)
+    say(getattr(report, "short", "") or report)
     # 7: clean-history. Every Claude Code this started has ended (item 6).
     if getattr(report, "complete", False):
+        heading("Claude's session history", say)
         drop_typed_ahead()
         return history.clean(ask, say, data=data)
     say(history.LATER)

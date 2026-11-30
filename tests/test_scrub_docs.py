@@ -200,6 +200,7 @@ def test_must_refuse_1_with_the_approvals_file_unreadable_only_listed_docs_get_a
     assert CURRENT in copies(config)
     assert not any(DOC_2 in path for path in copies(config))
     assert "Couldn't read the approvals file" in report
+    assert "Couldn't read the approvals file" in report.short  # #172, must-refuse 1
 
 
 # 2. A withdrawn doc's old copy is gone
@@ -450,6 +451,8 @@ def test_must_refuse_11_comments_by_someone_who_opted_out_are_left_out(config):
     assert "Ok." in text and "Fine." in text
     assert "2 comment(s) or reply(ies) by people who opted out were left out." in text
     assert "2 Google Doc comment(s) or reply(ies) by people who opted out" in report
+    assert "2 Google Doc comment(s) or reply(ies) by people who opted out" in report.short  # 172
+    no_real_values(report.short)
     no_real_values(text, report)
 
 

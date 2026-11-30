@@ -179,6 +179,23 @@ def test_must_refuse_4_the_repo_settings_deny_it_to_claudes_shells():
 # --- must refuse 5: shown first, then the typed word yes ---------------------------------------
 
 
+def test_must_refuse_172_3_the_list_and_every_warning_show_before_the_question(fake, layout):
+    code, script = clean(fake, "no")
+    asked = script.events.index(f"ASK {history.ASK}")
+    shown = "\n".join(script.events[:asked]).splitlines()
+    start = next(i for i, line in enumerate(shown) if line.endswith("It will delete:"))
+    assert sorted(shown[start + 1 : start + 3]) == sorted(
+        [f"  {layout['ours'].name}: 2 session(s)", f"  {layout['worktree'].name}: 1 session(s)"]
+    )
+    assert shown[start + 3 :] == [
+        "That includes what Claude Code keeps with them for this repo, such as its memory notes.",
+        "Nothing else is touched: not other projects, Claude's settings or history.jsonl, your "
+        "data folder or ~/.diffdata.",
+        "Close Claude Code before you go on.",
+    ]
+    assert script.asked == ["Type yes to delete these folders, or no to keep them: "]
+
+
 @pytest.mark.parametrize("answers", [("", "y", "no"), ("YES please", "no"), ("no",)])
 def test_must_refuse_5_anything_but_yes_deletes_nothing(fake, layout, answers):
     before = snapshot(fake["home"])

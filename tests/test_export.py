@@ -166,7 +166,7 @@ def world(tmp_path, monkeypatch):
             picked = w.picks.pop(0) if w.picks else set(docs)
             return export.google_signin.SignedIn(frozenset(docs), frozenset(picked), 0, w.home)
 
-        def collect(config, only, outcomes, picked):
+        def collect(config, only, outcomes, picked, problems):
             w.calls.append("google fetch")
             w.asked_for.append(set(only))
             for doc in only:
@@ -394,7 +394,7 @@ def test_a_fetch_that_fails_twice_is_said_and_the_export_goes_on(world, monkeypa
     w = world(["y", "", "push"])
     w.docs = ["FAKE-doc-id-0000000000001"]
 
-    def collect(config, only, outcomes, picked):
+    def collect(config, only, outcomes, picked, problems):
         w.calls.append("google fetch")
         raise export.google_signin.SignInError("Google didn't accept the sign-in.")
 
@@ -900,7 +900,7 @@ def test_a_lost_google_sign_in_signs_in_again_once(world, monkeypatch):
     w.fetched = set(w.docs)  # fetched before, so no sign-in first
     tries = []
 
-    def collect(config, only, outcomes, picked):
+    def collect(config, only, outcomes, picked, problems):
         tries.append(1)
         w.calls.append("google fetch")
         if len(tries) == 1:
@@ -1343,6 +1343,141 @@ def test_the_stop_hook_writes_a_message_with_a_lone_surrogate_and_returns_0(expo
     assert written is not None and written.startswith("Built ? 3.")
 
 
+# #172: less text, with every warning
+
+
+def test_each_main_step_has_a_heading_with_no_number(world):
+    w = ready(world, ["", "", "push"], docs=(A,), picks=[{A}])
+    w.approve_at_review = [{"F0FAKE001"}]
+    run(w)
+    assert [s.strip("\n") for s in w.said if s.startswith("\n== ")] == [
+        "== Checks ==",
+        "== Review ==",
+        "== Slack export ==",
+        "== Review ==",
+        "== Google Docs ==",
+        "== Scrub ==",
+        "== Push ==",
+        "== Claude's session history ==",
+    ]
+
+
+def test_must_refuse_172_2_the_scrub_and_push_text_come_around_the_unchanged_question(
+    world, monkeypatch
+):
+    w = world(["y", "push"])
+    push = "Have you read the copies? Type push to upload them, or Enter to stop: "
+
+    def ask(question):
+        w.said.append(question)
+        return World.ask(w, question)
+
+    def scrub(config):
+        report = export.scrub_run.Report(w.scrub(config))
+        report.short = "2 copies, 1 flag. Made-up warning."
+        return report
+
+    def pushed(config, answered=None):
+        report = store_push.Report("The full text.")
+        report.short = "2 copies added, 0 already there. Made-up label."
+        return report
+
+    monkeypatch.setattr(export.scrub_run, "scrub", scrub)
+    monkeypatch.setattr(export.store_push, "push", pushed)
+    assert export.run(ask=ask, say=w.say, claude=w.claude) == 0
+    assert w.said[w.said.index("\n== Scrub ==") :] == [
+        "\n== Scrub ==",
+        "2 copies, 1 flag. Made-up warning.",
+        f"Read the copies:  {w.data / 'scrubbed'}\n"
+        f"Check this too:   {w.data / 'private' / 'flags.md'}",
+        push,
+        "\n== Push ==",
+        "2 copies added, 0 already there. Made-up label.",
+        export.history.LATER,
+    ]
+
+
+def test_must_refuse_172_1_a_report_with_no_short_text_shows_in_full(world):
+    w = world(["y", "push"])
+    run(w)
+    assert "Scrubbed 2 copies." in w.said
+    assert "2 scrubbed copy(ies) added to the store." in w.said
+
+
+@pytest.mark.parametrize("step", ["scrub", "push"])
+def test_must_refuse_172_1_a_scrub_or_push_that_stops_says_why_in_full(world, monkeypatch, step):
+    w = world(["y", "push"])
+    why = "2 copy(ies) were added before it stopped, and the last one may or may not have been."
+    error = {"scrub": export.scrub_run.ScrubError, "push": store_push.PushError}[step]
+
+    def boom(*args, **options):
+        raise error(why)
+
+    module = {"scrub": export.scrub_run, "push": export.store_push}[step]
+    monkeypatch.setattr(module, step, boom)
+    assert run(w) == 1
+    assert w.said[-1] == f"diffdata export: {why}" and "clean-history" not in w.calls
+
+
+def test_must_refuse_172_4_typed_ahead_input_is_dropped_right_before_each_question(
+    world, monkeypatch
+):
+    w = ready(world, ["", "", "n", "push"], docs=(A, B), picks=[{A}])
+    w.approve_at_review = [{"F0FAKE001"}]
+    events = []
+    monkeypatch.setattr(export, "drop_typed_ahead", lambda: events.append("drop"))
+
+    def say(text):
+        events.append("say")
+        w.say(text)
+
+    def ask(question):
+        events.append("ask")
+        return World.ask(w, question)
+
+    export.run(ask=ask, say=say, claude=w.claude)
+    asked = [i for i, event in enumerate(events) if event == "ask"]
+    assert len(asked) == 4 and all(events[i - 1] == "drop" for i in asked)
+    assert events[-1] == "drop"  # and before clean-history, after its heading
+    assert w.asked == [
+        "Next: collect 1 approved canvas(es), then review again. Press Enter to go on, or "
+        "type stop: ",
+        "Next: fetch 2 Google Doc(s), with Google's sign-in if it's needed. Press Enter to go "
+        "on, or type stop: ",
+        "1 approved or listed doc(s) weren't picked. Sign in again to pick them? [y/N] ",
+        "Have you read the copies? Type push to upload them, or Enter to stop: ",
+    ]
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_must_refuse_172_6_claudes_last_message_is_never_cut(world, finished):
+    w = world(["y", ""] if finished else [""])
+    w.builds_test = finished
+    lines = [f"{n} made-up warning(s)." for n in range(60)]
+    w.last_message = "\n".join([*lines, "", export.CLOSING_LINE])
+    run(w)
+    whole = "\n".join(["", export.LAST_MESSAGE, *(f"  {line}" for line in lines)])
+    assert whole in w.said
+
+
+def test_must_refuse_172_5_and_6_only_a_successful_run_under_the_export_is_short():
+    body = (Path(export.REPO) / ".claude" / "commands" / "slack-export.md").read_text("utf-8")
+    build = body[body.index("9. **Build.**") : body.index("10. **Waiting for review.**")]
+    for words in (
+        "Under the export, after a **successful run** only",
+        "no command, read or search failed",
+        "doesn't say `No results were saved during this run`",
+        "After a stop or an error, or if you aren't sure, give the full report.",
+        "**Every warning and anything the user must do**",
+        "copy every other line of the build's output word for word",
+        "If you aren't sure whether a line is routine, include it.",
+        "as counts only",
+    ):
+        assert words in build
+    assert "quoting the error if there was one, with any shape it shows exactly as it is" in body
+    assert "**Report counts only.** Never repeat message or canvas text" in body
+
+
 # #167: one Google step, after the canvases. `ready` starts at the review, with no canvases.
 
 
@@ -1546,10 +1681,10 @@ def test_a_retry_whose_fetch_fails_isnt_called_picked_but_not_found(world, monke
     w = ready(world, ["", "y", ""], picks=[{A}, {A, B}])
     real = export.google_fetch.collect
 
-    def second_fails(config, only, outcomes, picked):
+    def second_fails(config, only, outcomes, picked, problems):
         if w.asked_for:
             raise export.google_signin.SignInError("Google didn't accept the sign-in.")
-        return real(config, only, outcomes, picked)
+        return real(config, only, outcomes, picked, problems)
 
     monkeypatch.setattr(export.google_fetch, "collect", second_fails)
     run(w)
@@ -1562,12 +1697,12 @@ def test_a_refused_sign_in_partway_asks_again_only_for_the_docs_not_read(world, 
     w.fetched = {A, B}  # so it starts with the saved sign-in
     real = export.google_fetch.collect
 
-    def refused_after_a(config, only, outcomes, picked):
+    def refused_after_a(config, only, outcomes, picked, problems):
         if not w.asked_for:
             outcomes[A] = export.google_fetch.UNCHANGED
             w.asked_for.append(set(only))
             raise export.google_signin.SignInError("Google didn't accept the sign-in.")
-        return real(config, only, outcomes, picked)
+        return real(config, only, outcomes, picked, problems)
 
     monkeypatch.setattr(export.google_fetch, "collect", refused_after_a)
     run(w)
@@ -1579,7 +1714,7 @@ def test_with_a_saved_sign_in_nobody_knows_what_was_picked_so_it_isnt_said(world
     w = ready(world, ["", ""])
     w.fetched = {A, B}
 
-    def collect(config, only, outcomes, picked):
+    def collect(config, only, outcomes, picked, problems):
         assert picked(A) is None and picked(B) is None
         outcomes.update({A: export.google_fetch.NEW, B: export.google_fetch.NOT_FOUND})
         return "Fetched."

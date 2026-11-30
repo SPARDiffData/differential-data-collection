@@ -24,7 +24,7 @@ from diffdata.scrub import run as scrub_run
 from diffdata.scrub import secrets
 from diffdata.scrub.people import People, Person, read_people, render
 from diffdata.scrub.run import ScrubError, scrub
-from diffdata.scrub.text import LATIN, Scrubber
+from diffdata.scrub.text import LATIN, MAYBE_SECRET, Flag, Scrubber
 
 CHANNEL = "C00000001"
 PARENT = "1790864040.000100"
@@ -264,6 +264,7 @@ def test_a_google_doc_that_isnt_opted_in_is_skipped(config, export):
         "1 clean copy(ies) skipped: canvases or docs not listed in config.toml or approved "
         "at review now, or from a source the scrub doesn't know." in report
     )
+    assert "1 clean copy(ies) skipped:" in report.short  # #172, must-refuse 1
 
 
 def test_the_manifest_lists_each_copy_and_says_its_not_approved(config, scrubbed):
@@ -291,6 +292,27 @@ def test_the_report_gives_counts_only(scrubbed):
         "list, and links that open the original, aren't checked yet. Read your copies before "
         "you push.",
     ]
+
+
+MISSES = (
+    "The scrub can miss names of people who aren't in the people list, and links that open "
+    "the original."
+)
+
+
+def test_must_refuse_172_2_the_exports_scrub_text_keeps_the_flags_and_warnings(scrubbed):
+    assert scrubbed.short.splitlines() == [
+        "5 copies, 3 flags. These copies are not approved for release.",
+        MISSES,
+    ]
+
+
+def test_the_exports_scrub_text_says_one_copy_one_flag(config, export, monkeypatch):
+    export()
+    flag = Flag(MAYBE_SECRET, "x", ())
+    monkeypatch.setattr(scrub_run, "make_copy", lambda *a: ("Made up.", None, [flag], 0))
+    report = scrub(replace(config, slack_channels=()))
+    assert report.short.startswith("1 copy, 1 flag. ")
 
 
 # The people list and the text steps on their own
@@ -563,7 +585,8 @@ def test_must_refuse_6_a_copy_with_anything_left_is_held_back(config, export, mo
         {"source": "slack", "id": "C00000001/2026-10-05", "why": why},
         {"source": "slack-canvas", "id": CANVAS, "why": why},
     ]
-    assert "2 copy(ies) held back, with no file written" in report
+    held = "2 copy(ies) held back, with no file written: see scrubbed/manifest.json for why."
+    assert held in report.splitlines() and held in report.short.splitlines()  # 172, item 1
 
 
 def test_must_refuse_7_a_name_shared_or_unknown_isnt_given_to_anyone(config, scrubbed):

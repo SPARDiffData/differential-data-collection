@@ -374,9 +374,10 @@ def clean(
     for folder, checked in found.matched.items():
         say(f"  {shown(folder.name)}: {sessions_in(checked)} session(s)")
     say(
-        "That includes what Claude Code keeps with them for this repo, such as its memory notes. "
+        "That includes what Claude Code keeps with them for this repo, such as its memory notes.\n"
         "Nothing else is touched: not other projects, Claude's settings or history.jsonl, your "
-        "data folder or ~/.diffdata. Close Claude Code before you go on."
+        "data folder or ~/.diffdata.\n"
+        "Close Claude Code before you go on."
     )
     while True:
         answer = ask(ASK).strip().lower()

@@ -2,6 +2,7 @@
 a fake Google and sign-in. What it reports must match what the scrub will use. Every value
 is made up; no network."""
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -137,7 +138,7 @@ def test_the_retry_leaves_the_doc_read_first_alone_when_its_sign_in_cant_reach_i
     assert step.copies() == {DOC, OTHER}
     # A later export with the saved sign-in: nothing new, so no sign-in and no question.
     step.google.docs = step.docs
-    assert "  read: 2" in step.run("") and len(step.shown) == 2
+    assert step.run("") == ["Google Docs: 2 of 2 read."] and len(step.shown) == 2
 
 
 def test_must_refuse_167_2_a_picked_doc_that_isnt_approved_gets_no_request(step, tmp_path):
@@ -162,7 +163,9 @@ def test_a_doc_withdrawn_during_the_sign_in_is_never_asked_for(step, tmp_path, m
     monkeypatch.setattr(export.google_signin, "sign_in", withdrawn_meanwhile)
     results = step.run("")
     assert not any(OTHER in url for url in step.google.urls())
-    assert results == ["Google files listed or approved: 1. On this export:", "  read: 1"]
+    # It's not the docs that were fetched any more, so every report and count shows (#172).
+    assert results[0].startswith("1 doc(s) to fetch")
+    assert results[1:] == ["Google files listed or approved: 1. On this export:", "  read: 1"]
 
 
 def test_only_a_sheet_approved_opens_no_sign_in_and_says_why(step, tmp_path):
@@ -270,8 +273,9 @@ def test_after_a_fetch_that_got_no_current_text_the_next_export_signs_in_again(s
     step.picks = [{DOC}, {DOC}]
     assert "  read: 0" in step.run("")
     assert f"google:{DOC}" in references.google_docs_fetched(tmp_path)[0]
-    assert "  read: 1" in step.run("") and len(step.shown) == 2
-    assert "  read: 1" in step.run("") and len(step.shown) == 2  # now it was, so no more
+    one_line = ["Google Docs: 1 of 1 read."]
+    assert step.run("") == one_line and len(step.shown) == 2
+    assert step.run("") == one_line and len(step.shown) == 2  # now it was, so no more
 
 
 def test_must_refuse_167_6_a_copy_whose_text_isnt_confirmed_is_said_apart(step, tmp_path):
@@ -340,3 +344,337 @@ def test_approvals_that_cant_be_read_arent_called_withdrawn(step, tmp_path, when
     step.said.clear()
     export.say_results(google_step, step.said.append)
     assert step.said == [export.google_fetch.APPROVALS_UNREADABLE]
+
+
+# #172: one line when every doc was read and nothing went wrong, else everything
+
+
+def all_read(step, tmp_path, *docs) -> None:
+    """Every doc approved, known to be a Google Doc, there, and picked."""
+    approve(tmp_path, *docs)
+    log_types(tmp_path, **dict.fromkeys(docs, "google-doc"))
+    step.docs = {doc: step.google.doc() for doc in docs}
+    step.picks = [set(docs)] * 2
+
+
+def no_changelog(*docs) -> dict[str, list[int]]:
+    return {f"{doc}/revisions/load": [403] for doc in docs}
+
+
+@pytest.mark.parametrize(
+    "without, more",
+    [
+        ((), ""),
+        ((OTHER,), " 1 has no full edit history."),
+        ((DOC, OTHER), " 2 have no full edit history."),
+    ],
+)
+def test_when_every_doc_is_read_the_google_step_ends_with_one_line(step, tmp_path, without, more):
+    all_read(step, tmp_path, DOC, OTHER, UNLISTED, GONE)
+    step.google.fail = no_changelog(*without)
+    results = step.run("")
+    assert results == [f"Google Docs: 4 of 4 read.{more}"]
+    assert step.said[0] == "\n== Google Docs =="
+    assert step.said[1].startswith("Signed in.") and step.said[2:] == results
+
+
+def test_a_doc_never_read_and_withdrawn_since_doesnt_stop_the_one_line(step, tmp_path):
+    all_read(step, tmp_path, DOC, OTHER)
+    step.picks = [{DOC}, {DOC}]
+    assert "  not picked at sign-in: 1" in step.run("", "n")
+    decide(tmp_path, (f"google:{OTHER}", "withdrawn"))
+    assert step.run("") == ["Google Docs: 1 of 1 read."]
+
+
+def replay_warning(step, tmp_path, monkeypatch):
+    text = step.docs[DOC]["changelog"]
+    assert '"ibi": 2' in text
+    step.docs[DOC]["changelog"] = text.replace('"ibi": 2', '"ibi": 99')
+
+
+def unfinished_fetch(step, tmp_path, monkeypatch):
+    folder = export.google_fetch.document_dir(tmp_path, "google-doc", DOC)
+    (folder / "raw" / "cut-short").mkdir(parents=True)
+
+
+def unreadable_fetch(step, tmp_path, monkeypatch):
+    folder = export.google_fetch.document_dir(tmp_path, "google-doc", DOC) / "raw" / "bad"
+    folder.mkdir(parents=True)
+    (folder / "fetch.json").write_text("not JSON", encoding="utf-8")
+
+
+def failed_build(step, tmp_path, monkeypatch):
+    def boom(*args):
+        raise ValueError
+
+    monkeypatch.setattr(export.google_fetch.google_doc, "write_document", boom)
+
+
+def with_fail(**fail):
+    def change(step, tmp_path, monkeypatch):
+        step.google.fail = {k.replace("DOC", DOC): v for k, v in fail["fail"].items()}
+
+    return change
+
+
+def with_doc(**changes):
+    def change(step, tmp_path, monkeypatch):
+        step.docs[DOC] = step.google.doc(**changes)
+
+    return change
+
+
+def unpicked(step, tmp_path, monkeypatch):
+    step.picks = [{OTHER}]
+
+
+def not_found(step, tmp_path, monkeypatch):
+    del step.docs[DOC]
+
+
+def a_sheet_too(step, tmp_path, monkeypatch):
+    approve(tmp_path, SHEET)
+    log_types(tmp_path, **{DOC: "google-doc", OTHER: "google-doc", SHEET: "google-sheet"})
+
+
+def over_the_limit(step, tmp_path, monkeypatch):
+    monkeypatch.setattr(export.google_signin, "LIMIT", 1)
+    step.picks = [{DOC}]
+
+
+def an_extra_file(step, tmp_path, monkeypatch):
+    real = export.google_signin.sign_in
+    monkeypatch.setattr(export.google_signin, "sign_in", lambda docs: replace(real(docs), others=1))
+
+
+def approvals_unread_once(call):
+    def change(step, tmp_path, monkeypatch):
+        real, calls = export.google_fetch.to_fetch, []
+
+        def to_fetch(config):
+            calls.append(1)
+            found = real(config)
+            return found._replace(approvals_read=False) if len(calls) == call else found
+
+        monkeypatch.setattr(export.google_fetch, "to_fetch", to_fetch)
+
+    return change
+
+
+def unknown_build_count(step, tmp_path, monkeypatch):
+    real = export.google_fetch.google_doc.build
+
+    def build(data):
+        counts = real(data)
+        counts["a new kind of problem"] = 1
+        return counts
+
+    monkeypatch.setattr(export.google_fetch.google_doc, "build", build)
+
+
+def unknown_report(step, tmp_path, monkeypatch):
+    real = export.google_fetch.collect
+    monkeypatch.setattr(export.google_fetch, "collect", lambda c, **o: str(real(c, **o)))
+
+
+def empty_copy(step, tmp_path, monkeypatch):
+    real = export.scrub_run.sources
+
+    def sources(config):
+        found, skipped = real(config)
+        return [source for source in found if source.id != DOC], skipped
+
+    monkeypatch.setattr(export.scrub_run, "sources", sources)
+
+
+def empty_doc(step, tmp_path, monkeypatch):
+    real = export.google_fetch.google_doc.read
+
+    def read(folder, fetches):
+        return None if folder.name == DOC else real(folder, fetches)
+
+    monkeypatch.setattr(export.google_fetch.google_doc, "read", read)
+
+
+NO_TEXT = {"/files/DOC/export?": [403], "/files/DOC/revisions?": [403]}
+PROBLEMS = {
+    "not picked": (unpicked, ["n"], "  not picked at sign-in: 1"),
+    "not found": (not_found, [], "  picked, but Google said not found: 1"),
+    "no permission": (with_fail(fail={"files/DOC?": [403]}), [], "  no permission: 1"),
+    "a folder": (
+        with_doc(mimeType="application/vnd.google-apps.folder"),
+        [],
+        "  not a Google Doc: 1",
+    ),
+    "a known Sheet": (a_sheet_too, [], "1 file(s) left out: not a Google Doc"),
+    "failed": (with_fail(fail={"files/DOC?": [500] * 4}), [], "Google answered HTTP 500."),
+    "no text": (with_fail(fail=NO_TEXT), [], "its text couldn't be fetched, so it doesn't count"),
+    "unconfirmed": (
+        lambda step, tmp_path, monkeypatch: (
+            with_doc(revisions=[{"id": "2", "modifiedTime": "2026-10-09T09:00:00.001Z"}])(
+                step, tmp_path, monkeypatch
+            ),
+            with_fail(fail={"files/DOC/export?": [403]})(step, tmp_path, monkeypatch),
+        ),
+        [],
+        "Current text couldn't be confirmed: 1.",
+    ),
+    "a part missing": (
+        with_fail(fail={"DOC/comments?": [403]}),
+        [],
+        "its comments couldn't be fetched, so the rest was saved without it.",
+    ),
+    "a part and the changelog missing": (
+        with_fail(fail={"DOC/comments?": [403], "DOC/revisions/load": [403]}),
+        [],
+        "its comments couldn't be fetched, so the rest was saved without it.",
+    ),
+    "over the limit": (over_the_limit, [], "  left for a later export: 1"),
+    "a replay warning": (replay_warning, [], "replay warning(s): check those docs' versions"),
+    "a failed build": (failed_build, [], "2 failed to build."),
+    "a skipped build": (unreadable_fetch, [], "1 skipped."),
+    "an unfinished fetch": (unfinished_fetch, [], "1 unfinished."),
+    "no copy to scrub": (empty_copy, [], "Fetched, but with no copy to scrub or push: 1"),
+    "an empty doc": (empty_doc, [], "Fetched, but with no copy to scrub or push: 1"),
+    "an extra file sent back": (an_extra_file, [], "Google also sent back 1 other file(s)"),
+    "approvals unread when choosing": (approvals_unread_once(1), [], "  read: 2"),
+    "approvals unread before signing in": (approvals_unread_once(2), [], "  read: 2"),
+    "a new kind of count": (unknown_build_count, [], "  read: 2"),
+    "an unknown report": (unknown_report, [], "  read: 2"),
+}
+
+
+@pytest.mark.parametrize("problem", PROBLEMS)
+def test_must_refuse_172_1_every_problem_with_a_doc_still_shows_in_full(
+    step, tmp_path, monkeypatch, problem
+):
+    change, answers, shown = PROBLEMS[problem]
+    all_read(step, tmp_path, DOC, OTHER)
+    change(step, tmp_path, monkeypatch)
+    step.run("", *answers)
+    text = "\n".join(step.said)
+    assert shown in text
+    assert "doc(s) to fetch (0 listed," in text and "Built " in text  # collect()'s own report
+    assert "Google files listed or approved:" in text and "  read: " in text
+    assert "Google Docs: " not in text
+
+
+def test_must_refuse_172_1_a_doc_left_for_later_that_has_a_copy_still_shows(
+    step, tmp_path, monkeypatch
+):
+    all_read(step, tmp_path, DOC, OTHER)
+    step.run("")
+    assert step.copies() == {DOC, OTHER}
+    monkeypatch.setattr(export.google_signin, "LIMIT", 1)
+    results = step.run("")
+    assert "  left for a later export: 1" in results
+    assert "Google Docs: " not in "\n".join(step.said)
+
+
+def test_must_refuse_172_1_a_first_fetchs_warning_stays_after_a_clean_retry(step, tmp_path):
+    all_read(step, tmp_path, DOC, OTHER)
+    step.google.fail = {f"{DOC}/comments?": [403]}
+    step.picks = [{DOC}, {OTHER}]
+    results = step.run("", "y")
+    text = "\n".join(step.said)
+    assert "its comments couldn't be fetched" in text and text.count("doc(s) to fetch") == 2
+    assert results == ["Google files listed or approved: 2. On this export:", "  read: 2"]
+
+
+def test_must_refuse_172_1_a_warning_from_before_the_sign_in_ended_isnt_lost(step, tmp_path):
+    # DOC is read without its comments, then Google refuses the sign-in. The second fetch is
+    # only for OTHER, and is clean.
+    all_read(step, tmp_path, DOC, OTHER)
+    step.google.fail = {f"{DOC}/comments?": [403], f"files/{OTHER}?": [401]}
+    results = step.run("")
+    warning = "Approved item a: its comments couldn't be fetched"
+    assert sum(warning in said for said in step.said) == 1 and len(step.shown) == 2
+    assert results[-2:] == ["Google files listed or approved: 2. On this export:", "  read: 2"]
+
+
+def test_must_refuse_172_1_a_build_problem_from_before_the_sign_in_ended_isnt_lost(
+    step, tmp_path, monkeypatch
+):
+    all_read(step, tmp_path, DOC, OTHER)
+    step.google.fail = {f"files/{OTHER}?": [401, 401]}  # both fetches stop, so neither reports
+    failed_build(step, tmp_path, monkeypatch)
+    step.run("")
+    assert "1 failed to build." in "\n".join(step.said)
+    assert "  failed for another reason: 1" in step.said
+
+
+def test_must_refuse_172_1_a_fetch_that_stops_partway_still_says_what_it_found(
+    step, tmp_path, monkeypatch
+):
+    all_read(step, tmp_path, DOC, OTHER)
+    step.google.fail = {f"{DOC}/comments?": [403]}
+
+    def boom(config):
+        raise RuntimeError("made up")
+
+    monkeypatch.setattr(export.google_fetch, "build_report", boom)
+    step.run("")
+    text = "\n".join(step.said)
+    assert "its comments couldn't be fetched" in text and "stopped on RuntimeError" in text
+    assert "Google Docs: " not in text and "  read: 2" in text
+
+
+def test_must_refuse_172_1_a_failure_after_a_clean_fetch_shows_everything(
+    step, tmp_path, monkeypatch
+):
+    all_read(step, tmp_path, DOC, OTHER)
+
+    def boom(*args):
+        raise RuntimeError("made up")
+
+    monkeypatch.setattr(export, "offer_retry", boom)
+    results = step.run("")
+    assert any("stopped on RuntimeError" in said for said in step.said)
+    assert results[0].startswith("2 doc(s) to fetch") and "  read: 2" in results
+
+
+def test_must_refuse_172_1_approvals_that_cant_be_read_after_a_clean_fetch_show_everything(
+    step, tmp_path
+):
+    all_read(step, tmp_path, DOC, OTHER)
+    step.config = config_for(tmp_path, DOC, OTHER)  # both listed, so both are still counted
+    google_step = export.collect_docs(lambda question: "", step.said.append)
+    (tmp_path / "approvals.jsonl").write_text("not JSON\n", encoding="utf-8")
+    step.said.clear()
+    export.say_results(google_step, step.said.append)
+    assert step.said[0].startswith("2 doc(s) to fetch")
+    assert step.said[1:] == [
+        export.google_fetch.APPROVALS_UNREADABLE,
+        "Google files listed or approved: 2. On this export:",
+        "  read: 2",
+    ]
+
+
+def test_must_refuse_172_1_if_counting_fails_the_held_report_still_shows(
+    step, tmp_path, monkeypatch
+):
+    all_read(step, tmp_path, DOC)
+    step.google.fail = no_changelog(DOC)
+    google_step = export.collect_docs(lambda question: "", step.said.append)
+    assert not any("no whole changelog" in said for said in step.said)
+
+    def boom(config):
+        raise RuntimeError("made up")
+
+    monkeypatch.setattr(export.scrub_run, "sources", boom)
+    with pytest.raises(RuntimeError):
+        export.say_results(google_step, step.said.append)
+    text = "\n".join(step.said)
+    assert "Approved item a: no whole changelog" in text and "  read: 1" in text
+    assert "Google Docs: " not in text
+    assert DOC not in repr(google_step)
+
+
+def test_with_no_fetch_the_results_have_their_heading_once(step, tmp_path):
+    all_read(step, tmp_path, DOC)
+    for google_step in (export.GoogleStep(), None):  # stopped at the canvases, or at Google
+        step.said = []
+        google_step = google_step or export.collect_docs(lambda q: "stop", step.said.append)
+        export.say_results(google_step, step.said.append)
+        assert step.said[0] == "\n== Google Docs ==" and step.said.count(step.said[0]) == 1
+        assert "  not asked for on this export: 1" in step.said

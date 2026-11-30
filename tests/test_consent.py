@@ -279,7 +279,7 @@ def test_must_refuse_167_8_with_only_sheets_and_slides_nothing_is_waiting(
     assert producer_export.collect_canvases(
         config, lambda *a: asked.append("claude"), [], asked.append, said.append
     )
-    assert asked == [] and said == ["\nThe review:"]
+    assert asked == [] and said == ["\n== Review =="]
     assert capsys.readouterr().out == "Nothing is waiting for review.\n"
     assert not approvals_file(config).exists()
 
