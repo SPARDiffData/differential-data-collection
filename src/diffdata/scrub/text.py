@@ -199,6 +199,9 @@ class Scrubber:
     """The replacements for one people list, built once per run."""
 
     def __init__(self, people: People):
+        # How many secrets and possible secrets scrub() has replaced so far, for the check that
+        # holds back a Google Doc's edit history (#175). Never their values.
+        self.secrets_found = 0
         self.ids = {slack_id: p.placeholder for p in people.people for slack_id in p.slack_ids}
         self.not_names = {key(word) for word in people.not_names}
         known = sorted(self.ids, key=longest_first)
@@ -255,6 +258,7 @@ class Scrubber:
 
     def secrets(self, text: str, flags: list[Flag]) -> str:
         found = secrets.secrets(text)
+        self.secrets_found += len(found)
         flags += [
             Flag(MAYBE_SECRET, "")
             for *_, placeholder in found

@@ -120,7 +120,8 @@ CODE_HELP = (
     "A project code is DD- and 4 capital letters or digits, with no 0, O, 1, I or L, like DD-7KQ4"
 )
 # The agreed texts, from the sign-up procedure doc ("Message texts"), word for word, with one
-# line changed as approved on #150 (D15). add-team fills in [code] and [opt-out link] only:
+# line changed as approved on #150 (D15). Both also say that nobody reads edit histories before
+# upload (#175, Lachlan, 2026-12-01). add-team fills in [code] and [opt-out link] only:
 # [close date], [mentor] and [channel] are the producer's to fill in (D1, D3).
 CODE_FIELD = "[code]"
 LINK_FIELD = "[opt-out link]"
@@ -129,14 +130,14 @@ NOTICE = """\
 
 The project collects the messages and docs where research decisions actually get made, the part final papers leave out, to help AI safety research. About the project: https://docs.google.com/document/d/1ggbdAYohoFG06BrUmxuWczUXqiHAqD3CBWN2z3ShW54/edit
 
-- **On [close date] I'll run their tool on this channel.** It leaves out anyone who opted out, pseudonymises names (replacing them with codes like [Person 3]) and removes contact details and secrets, and I review everything before it's uploaded.
+- **On [close date] I'll run their tool on this channel.** It leaves out anyone who opted out, pseudonymises names (replacing them with codes like [Person 3]) and removes contact details and secrets, and I review everything before it's uploaded, except Google Docs edit histories. These can include deleted text and are only checked automatically.
 - **The scrubbed data goes to the project's storage** and is shared only with approved research groups, each for one use: control evaluations and conceptual reasoning at Redwood Research, and SPAR's study of how research programs run. Some people think conceptual reasoning work speeds up AI capabilities, so you can leave your data out of that use alone.
 - **By [close date], use the opt-out form ([opt-out link]) with project code [code]** to opt out of everything, or of particular uses. You don't need to give your name or a reason. After the 7 days, the project team gives my copy of the tool the list of who to leave out.
 - **You can change your choices or object any time after that,** with the same form, and they'll act on it within 14 days.
 
 Please keep sensitive or private personal details out of this channel. Questions: ask me, or spardiffdata＠gmail.com. Privacy notice: https://docs.google.com/document/d/10lLqAHVoNYXux-fWmzYfOuZj-ywjsMOZwfbTZs-Rvkc/edit"""  # noqa: E501
 MENTOR = """\
-Hi [mentor], a heads-up: I've signed our project channel #[channel] up for the SPAR project *Differential Data for Automated AI Safety Research*. It collects research discussions, scrubbed and reviewed by me first, for AI safety research. Nothing is collected before [close date]. If you'd like your messages and edits left out, or kept out of particular uses such as conceptual reasoning, use the opt-out form ([opt-out link]) with project code [code], or just tell me. [If you'd rather the channel weren't included at all, tell me and I'll withdraw it.] More: About the project https://docs.google.com/document/d/1ggbdAYohoFG06BrUmxuWczUXqiHAqD3CBWN2z3ShW54/edit, Privacy notice https://docs.google.com/document/d/10lLqAHVoNYXux-fWmzYfOuZj-ywjsMOZwfbTZs-Rvkc/edit"""  # noqa: E501
+Hi [mentor], a heads-up: I've signed our project channel #[channel] up for the SPAR project *Differential Data for Automated AI Safety Research*. It collects research discussions, scrubbed and reviewed by me first (except Google Docs edit histories, which can include deleted text and are only checked automatically), for AI safety research. Nothing is collected before [close date]. If you'd like your messages and edits left out, or kept out of particular uses such as conceptual reasoning, use the opt-out form ([opt-out link]) with project code [code], or just tell me. [If you'd rather the channel weren't included at all, tell me and I'll withdraw it.] More: About the project https://docs.google.com/document/d/1ggbdAYohoFG06BrUmxuWczUXqiHAqD3CBWN2z3ShW54/edit, Privacy notice https://docs.google.com/document/d/10lLqAHVoNYXux-fWmzYfOuZj-ywjsMOZwfbTZs-Rvkc/edit"""  # noqa: E501
 
 
 class AdminError(Exception):

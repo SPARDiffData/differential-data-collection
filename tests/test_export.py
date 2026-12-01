@@ -88,6 +88,7 @@ class World:
         self.shown: list[list[str]] = []  # the IDs each sign-in's picker got
         self.asked_for: list[set[str]] = []  # the docs each fetch was told to fetch
         self.limit_to_picked = False  # whether an unpicked doc's fetch says "not found"
+        self.scrubbed_fresh: list[bool] = []  # whether each scrub got a fresh opt-out list
         self.complete = True
         self.pushed_with: list[str | None] = []
         self.last_message: str | None = None  # from the Stop hook's mark (#163)
@@ -120,8 +121,9 @@ class World:
             self.approved |= self.approve_at_review.pop(0)
         return 0
 
-    def scrub(self, config) -> str:
+    def scrub(self, config, fresh) -> str:
         self.calls.append("scrub")
+        self.scrubbed_fresh.append(fresh)
         folder = self.data / "scrubbed"
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "manifest.json").write_text(f'{{"scrub": {len(self.calls)}}}')
@@ -758,7 +760,7 @@ def test_no_clean_history_after_a_push_that_didnt_send_everything(world):
 def test_an_unexpected_error_shows_only_its_type(world, monkeypatch):
     w = world(["y", "push"])
 
-    def boom(config):
+    def boom(config, fresh):
         raise ValueError("F0FAKE001 secret canvas title")
 
     monkeypatch.setattr(export.scrub_run, "scrub", boom)
@@ -776,7 +778,7 @@ def test_closed_input_says_how_to_carry_on(world):
 def test_ctrl_c_stops_and_says_how_to_carry_on(world, monkeypatch):
     w = world(["y", "push"])
 
-    def interrupted(config):
+    def interrupted(config, fresh):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(export.scrub_run, "scrub", interrupted)
@@ -1372,8 +1374,8 @@ def test_must_refuse_172_2_the_scrub_and_push_text_come_around_the_unchanged_que
         w.said.append(question)
         return World.ask(w, question)
 
-    def scrub(config):
-        report = export.scrub_run.Report(w.scrub(config))
+    def scrub(config, fresh):
+        report = export.scrub_run.Report(w.scrub(config, fresh))
         report.short = "2 copies, 1 flag. Made-up warning."
         return report
 

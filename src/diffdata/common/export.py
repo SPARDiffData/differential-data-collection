@@ -15,8 +15,10 @@ It runs in the producer's own terminal, in this order:
      what's collected and approved so far (#165). Without a Google client in ~/.diffdata/, or
      when the sign-in or fetch fails, it says so and goes on. A doc with no clean copy saved
      is never scrubbed or pushed
-  5  rebuilds if the opt-out list changed since the build, then scrubs
-  6  asks for a typed `push` once the producer has read the copies, and pushes this scrub only
+  5  fetches the opt-out list again, rebuilds if it changed since the build, then scrubs
+  6  says how many Google Docs edit histories are ready, which the producer doesn't have to
+     read (#175), asks for a typed `push` once they've read the other copies, and pushes this
+     scrub only. push() fetches the list once more first
   7  runs clean-history, after the Claude Code it started has ended
 
 Claude Code opens interactively, with only the slash command as its prompt, in the repo
@@ -993,15 +995,20 @@ def steps(ask: Ask, say: Say, claude: Claude) -> int:
     # 5: scrub, rebuilt first if the opt-out list changed since the build. Read again: each
     # /slack-export's start fetches the team's list too.
     heading("Scrub", say)
+    # The newest list, or every edit history is held back (#175). Anyone new on it changes
+    # config.toml's stamp below, so the build comes first.
+    refetched = team_optouts.refetch(load_config())
     config = load_config()
     if scrub_run.saved_left_out(config)[2] != slack_inbox.applied_stamp(data):
         say(slack_export.build(config))
-    scrubbed = scrub_run.scrub(config)
+    scrubbed = scrub_run.scrub(config, refetched)
     say(getattr(scrubbed, "short", "") or scrubbed)
     say(
         f"Read the copies:  {data / scrub_run.SCRUBBED}\n"
         f"Check this too:   {data / scrub_run.PRIVATE / scrub_run.FLAGS}"
     )
+    if histories := getattr(scrubbed, "histories", ""):
+        say(histories)
     # 6: push, after a push typed for this scrub (item 3).
     answered = store_push.manifest_digest(data)
     if answered is None:
