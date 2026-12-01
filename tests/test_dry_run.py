@@ -178,16 +178,21 @@ def test_sh_with_the_real_installer_starts_setup_with_the_team_file(box):  # noq
 
 def run_ps1(shell: str, home: Path, download="'made up'", extra="", **env: str) -> str:
     """Run dry-run.ps1 as `irm … | iex` does. `download` is what the stand-in for
-    Invoke-RestMethod runs, so nothing is fetched. `extra` runs first."""
+    Invoke-RestMethod runs, so nothing is fetched. `extra` runs first. PowerShell makes folders
+    in USERPROFILE as it starts, so it starts in a spare fake one, and the script gets `home`."""
+    profile = home.parent / "profile"
+    profile.mkdir()
+    user_folder = env.pop("USERPROFILE", str(home)).replace("'", "''")
     base = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "DIFFDATA_REPO")}
     command = (
         f'function Invoke-RestMethod {{ Write-Host "ASKED $args"; {download} }}; {extra}; '
+        f"$env:USERPROFILE = '{user_folder}'; "
         f"Get-Content -Raw -LiteralPath '{PS1}' | Invoke-Expression; "
         'Write-Host "AFTER repo=[$env:DIFFDATA_REPO]"'
     )
     done = subprocess.run(
         [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
-        capture_output=True, text=True, env={**base, "USERPROFILE": str(home), **env},
+        capture_output=True, text=True, env={**base, "USERPROFILE": str(profile), **env},
         timeout=180, check=False,
     )  # fmt: skip
     out = done.stdout + done.stderr
