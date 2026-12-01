@@ -441,7 +441,9 @@ def google_docs_sign_in(config: Config) -> str:
 def run_scrub() -> int:
     try:
         # Edit histories are copied only with the newest opt-out list (#175).
-        fresh = team_optouts.refetch(load_config())
+        # A missing data folder is left for the scrub to report: saving the list would make it.
+        config = load_config()
+        fresh = config.data_dir.is_dir() and team_optouts.refetch(config)
         report = scrub_run.scrub(load_config(), fresh)
     except (ConfigError, UnsafeDataDirError, scrub_run.ScrubError) as e:
         print(f"diffdata scrub: {e}", file=sys.stderr)

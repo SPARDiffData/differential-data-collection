@@ -573,7 +573,8 @@ INCOMPLETE = {
     "a first revision missing": {"entries": shifted(log_of(("One\n", "Two\n")), 1), "last": 3},
     "a log behind the newest revision": {"last": 3},
     "no newest revision listed": {"revisions_json": None},
-    "a newest revision older than the doc": {"listed": "2026-10-06T08:59:59.999Z"},
+    "a newest revision over a second older": {"listed": "2026-10-06T08:59:58.999Z"},
+    "a newest revision over a second newer": {"listed": "2026-10-06T09:00:01.001Z"},
     "no modified time": {"metadata_json": json.dumps({"id": DOC, "name": "Fake notes"})},
     "text made before the log": {
         "snapshot": [{"ty": "is", "ibi": 1, "s": "Earlier"}],
@@ -647,6 +648,74 @@ def test_must_refuse_a_log_older_than_what_a_later_fetch_found(config, name):
     add_doc(config.data_dir, when=LATER, **LATER_FETCHES[name])
     scrub(config, True)
     assert why(config) == scrub_run.NOT_COMPLETE
+
+
+@pytest.mark.parametrize("listed", ["2026-10-06T08:59:59.000Z", "2026-10-06T09:00:01.000Z"])
+def test_drives_times_can_be_up_to_a_second_apart(config, listed):
+    # Both times of the one edit, as Drive gives them, at the limit either way.
+    add_doc(config.data_dir, listed=listed, export_txt="Final\n")
+    scrub(config, True)
+    assert why(config) is None
+    assert len(histories(sent(config)[0])) == 1
+    # A later fetch must still find exactly the same modified time.
+    add_doc(config.data_dir, when=LATER, **NO_HISTORY | {"modified": "2026-10-06T09:00:00.001Z"})
+    scrub(config, True)
+    assert why(config) == scrub_run.NOT_COMPLETE
+
+
+NO_COMMENTS = {"comments_json": None}
+
+
+def test_must_refuse_a_history_when_google_refuses_only_the_comments(config):
+    add_doc(config.data_dir, **NO_COMMENTS)
+    scrub(config, True)
+    assert why(config) == scrub_run.NOT_COMPLETE and CURRENT in copies(config)
+    only_the_history_waits_or_dates(config)
+    # Once a later fetch saves them, though there are none, the history can go.
+    add_doc(config.data_dir, when=LATER, **NO_HISTORY)
+    scrub(config, True)
+    assert why(config) is None
+
+
+def test_must_refuse_a_history_when_a_later_fetch_couldnt_get_the_comments(config):
+    add_doc(config.data_dir)
+    scrub(config, True)
+    assert why(config) is None
+    add_doc(config.data_dir, when=LATER, **NO_HISTORY | NO_COMMENTS)
+    only_the_history_waits(config)
+    scrub(config, True)
+    assert why(config) == scrub_run.NOT_COMPLETE
+
+
+def test_must_refuse_a_history_while_a_newer_fetch_is_unfinished(config):
+    add_doc(config.data_dir)
+    raw = document_dir(config.data_dir, google_doc.SOURCE, DOC) / "raw"
+    write(raw / "20261001T090000Z" / "metadata.json", "{}")  # an older one doesn't matter
+    scrub(config, True)
+    assert why(config) is None
+    write(raw / LATER.replace("-", "").replace(":", "") / "metadata.json", "{}")  # cut short
+    only_the_history_waits(config)
+    scrub(config, True)
+    assert why(config) == scrub_run.NOT_COMPLETE
+    add_doc(config.data_dir, when="2026-10-14T09:00:00Z", **NO_HISTORY)  # the next one finishes
+    scrub(config, True)
+    assert why(config) is None
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_with_two_channels_the_earliest_point_counts(config, monkeypatch, order):
+    seconds = int(T0.timestamp())
+    held = {"CFAKE1": (seconds, 0), "CFAKE2": (seconds + 600, 0)}
+    began = str(seconds + 7200)
+    monkeypatch.setattr(
+        scrub_run.slack_state,
+        "start_points",
+        lambda folder: (dict.fromkeys(held, began), {(c, "run"): None for c in held}),
+    )
+    monkeypatch.setattr(scrub_run.slack_state, "start_time", lambda point: T0 + timedelta(hours=2))
+    late = {channel: set() for channel in held}
+    ordered = dict(list(held.items())[::order])
+    assert scrub_run.joins_known_to(config, True, late, ordered) == T0
 
 
 def test_a_later_fetch_of_an_unchanged_doc_keeps_its_history(config):
@@ -1043,6 +1112,13 @@ def test_a_scrub_by_hand_makes_histories_only_with_the_newest_list(
     assert "Edit histories: 1 held back." in out and "Made-up failure" not in out
 
 
+def test_a_scrub_by_hand_never_makes_a_missing_data_folder(config, typed, team_lists, capsys):
+    config.data_dir.rename(config.data_dir.with_name("moved"))
+    assert cli.main(["scrub"]) == 1
+    assert "The data folder doesn't exist yet" in capsys.readouterr().err
+    assert not config.data_dir.exists() and not team_lists.asked
+
+
 def test_a_scrub_by_hand_reads_config_again_after_the_list(config, typed, team_lists, capsys):
     add_doc(config.data_dir)
     team_lists.lists = {
@@ -1193,4 +1269,7 @@ def test_refetch_uses_the_same_checks_as_an_exports_start(config, monkeypatch):
 def test_the_exact_time_of_the_last_edit_is_used(config):
     add_doc(config.data_dir)
     versions, edited = complete_history(config.data_dir, DOC)
-    assert edited == exact("2026-10-05T10:00:00Z") and len(versions) == 2
+    assert edited == exact(MODIFIED) and len(versions) == 2  # later than the log's last edit
+    earlier = "2026-10-05T09:59:59.500Z"  # than the log's last edit, so that's used
+    add_doc(config.data_dir, doc_id=DOC_2, modified=earlier)
+    assert complete_history(config.data_dir, DOC_2)[1] == exact("2026-10-05T10:00:00Z")

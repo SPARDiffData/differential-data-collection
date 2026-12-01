@@ -88,6 +88,10 @@ CO_WRITING = timedelta(minutes=5)
 LARGE_DELETION = 100
 # Google puts this in front of the changelog's JSON so a browser won't run it as a script.
 XSSI_PREFIX = ")]}'"
+# The most a doc's modified time and its newest revision's time may differ for a complete
+# history. Drive's are often up to a second apart (#175, Lachlan's choice on 2026-12-01). A longer
+# gap could mean the history is missing an edit, and an edit within it could still be missed.
+TIMES_APART = timedelta(seconds=1)
 # Changelog ops that change no text, though the replay doesn't use them: add, update, delete or
 # tether an entity (an image, a list), and nothing at all. Any other op the replay doesn't know
 # (such as one that restores an older version) could change the text, so a doc with one has no
@@ -547,12 +551,16 @@ def read(folder: Path, fetches: list[Fetch]) -> Reading | None:
 
 def complete_history(data: Path, doc_id: str) -> tuple[list[tuple[str, str]], datetime] | None:
     """A doc's whole edit history, for its scrubbed copy (#175): each version as (its time, its
-    text), oldest first, and when the doc was last edited. None unless all of this is sure:
+    text), oldest first, and when the doc was last edited (the later of the changelog's last
+    time and the doc's modified time). None unless all of this is sure:
       - the newest saved changelog has every revision from 1 to the newest one Drive listed
-        in that fetch, which was made exactly at the doc's modified time (as
-        google_fetch.current_text() checks it), and it doesn't start from text made earlier
+        in that fetch, whose time is at most TIMES_APART from the doc's modified time, and
+        it doesn't start from text made earlier
       - every later fetch that read the doc found that same modified time, and the newest
-        fetch did read it
+        saved fetch did read it, and saved its comments (an empty list counts): Google can
+        refuse only those, and they couldn't be checked
+      - no newer fetch is unfinished: its save was cut short, and the doc may have changed. A
+        later fetch that finishes clears this. (Fetch IDs start with their time, so they sort.)
       - the replay knew every op that could change the text, and gave no warning
       - every version comes from that replay, none from a Drive revision or our own snapshot,
         and they're in time order"""
@@ -565,12 +573,17 @@ def complete_history(data: Path, doc_id: str) -> tuple[list[tuple[str, str]], da
         logs = [n for n, f in enumerate(read_ok) if "changelog.json" in f.files]
         if unreadable or not logs or read_ok[-1] is not fetches[-1]:
             return None
+        if "comments.json" not in read_ok[-1].files or any(
+            path.name > fetches[-1].folder.name and not (path / "fetch.json").exists()
+            for path in folder.glob("raw/*/")
+        ):
+            return None
         newest = read_ok[logs[-1]]
         modified = google_fetch.modified_time(newest)
         last = google_fetch.newest_listed([r for _, r in newest.pages("revisions")])
         changelog = newest.json("changelog.json")
         if not (
-            google_fetch.same_time(modified, last.get("modifiedTime"))
+            abs(exact(modified) - exact(last.get("modifiedTime"))) <= TIMES_APART
             and google_fetch.complete(changelog, int(last["id"]))
             and all(
                 google_fetch.same_time(modified, google_fetch.modified_time(f))
@@ -595,7 +608,7 @@ def complete_history(data: Path, doc_id: str) -> tuple[list[tuple[str, str]], da
             return None
         edited = max(e["ts_ms"] for e in edits if e["source"] == "changelog")
         kept = [(event["at"], text) for event, text in keep_changes(reading.versions)]
-        return kept, datetime.fromtimestamp(edited / 1000, UTC)
+        return kept, max(datetime.fromtimestamp(edited / 1000, UTC), exact(modified))
     except Exception:  # raw in any shape we don't expect: not sure, so no history
         return None
 
