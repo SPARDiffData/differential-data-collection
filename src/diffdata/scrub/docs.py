@@ -1,8 +1,15 @@
-"""Google Docs in the scrub (#147): who wrote each comment, and the comments copy.
+"""Google Docs in the scrub: who wrote each comment, the comments copy (#147), and the edit
+history's copy (#175).
 
-Each opted-in doc gets two scrubbed copies (scrub/run.py): its current version, from the
-clean copy in documents/current/, and its comments, built here from the doc's events.jsonl
-(common/documents.py). Versions and suggestions aren't scrubbed or sent yet.
+Each opted-in doc gets up to three scrubbed copies (scrub/run.py): its current version, from
+the clean copy in documents/current/; its comments, built here from the doc's events.jsonl
+(common/documents.py); and its edit history. Suggestions aren't scrubbed or sent yet.
+
+The history copy holds every version's full text, oldest first, and no editor's name or ID.
+Its header's `versions` line has each version's time, in the same order. The versions are
+scrubbed as one text, with VERSION_END between them. A doc's own text can't add or move one: a
+history is held back if any version has VERSION_MARK in it, or if, once scrubbed, there isn't
+exactly one VERSION_END between each two versions and no other VERSION_MARK.
 
 Comment authors are Drive display names, never emails. The people list comes from Slack, so
 each author is matched to it by their whole name, compared as names are compared (any case,
@@ -39,20 +46,27 @@ from diffdata.scrub.text import SHARED, Flag, key
 
 SOURCE = google_doc.SOURCE  # "google-doc": the current version's copy
 COMMENTS = f"{SOURCE}-comments"  # its comments' copy
+HISTORY = f"{SOURCE}-history"  # its edit history's copy
+# A bigger history is held back, never cut short: more versions, or more bytes of their text.
+MAX_VERSIONS, MAX_HISTORY_BYTES = 100, 5_000_000
 # An author with no name. A placeholder, so no person's name can be matched in it.
 SOMEONE = "[no name]"
 # Between a document's title and body when they're scrubbed as one text (fields_text):
 # three placeholders on a line of their own. No step changes a placeholder, and none puts
 # these three side by side.
 TITLE_END = "\n\n[meeting link][phone][email]\n\n"
+# Between two versions in a history copy: placeholders too, in another order.
+VERSION_MARK = "[email][phone][meeting link]"
+VERSION_END = f"\n\n{VERSION_MARK}\n\n"
 TIME = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z"
 # Every header line but the title, and the shape its value must have.
 FIXED = {
-    "source": re.compile(r"slack-canvas|google-doc|google-doc-comments"),
+    "source": re.compile(r"slack-canvas|google-doc|google-doc-comments|google-doc-history"),
     "id": re.compile(r"[A-Za-z0-9_-]+"),
     "link": re.compile(r"https://docs\.google\.com/document/d/[A-Za-z0-9_-]+"),
     "last_changed": re.compile(TIME),
     "collected_at": re.compile(TIME),
+    "versions": re.compile(rf"{TIME}(?: {TIME})*"),
     "tool": re.compile(r"diffdata [0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*"),
 }
 
@@ -181,6 +195,28 @@ def from_fields(header: Header, text: str) -> Header | None:
     if title(header) is None and new_title:
         return None
     return with_title(header, new_title if title(header) is not None else None, body)
+
+
+def history_copy(doc_id: str, doc_title: str, versions: list[tuple[str, str]]) -> str | None:
+    """The history copy before the text steps run, from each version's time and text, with the
+    doc's title now. None if a version holds VERSION_MARK."""
+    if any(VERSION_MARK in text for _, text in versions):
+        return None
+    lines = {
+        "title": doc_title,
+        "source": HISTORY,
+        "id": doc_id,
+        "last_changed": versions[-1][0],
+        "versions": " ".join(at for at, _ in versions),
+    }
+    return join(Header(tuple(lines.items()), "\n" + VERSION_END.join(t for _, t in versions)))
+
+
+def versions_apart(header: Header, body: str) -> bool:
+    """Whether a scrubbed history's body has one VERSION_END between each two versions that
+    its header lists, and VERSION_MARK nowhere else."""
+    between = len(dict(header.lines)["versions"].split()) - 1
+    return body.count(VERSION_MARK) == body.count(VERSION_END) == between
 
 
 def whole_names(people: People) -> dict[str, set[str]]:

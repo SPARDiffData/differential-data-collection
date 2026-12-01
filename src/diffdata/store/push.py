@@ -21,6 +21,12 @@ Every check runs before the store is opened, so a refusal sends nothing:
     the scrub's last check, run again here, finds a name, a Slack ID, an email, a secret, a
     meeting link or a phone number
 
+A Google Doc's edit history (#175) is checked the same way. The push also works out again
+whether histories may be sent: it fetches the team's opt-out list again first, and asks the
+scrub's own rules (joins_known_to() and make_copy()), never anything in the manifest. One that
+isn't allowed now isn't sent, and the other copies still go. If the fetched list has someone new
+on it, the check that the same people are left out stops the whole push.
+
 Each canvas or doc is checked again just before its copy is sent, so one withdrawn while the
 push runs isn't sent.
 
@@ -33,6 +39,7 @@ In the store, each copy goes to
 part only. Copies not approved for release are refused unless [store]'s send_not_approved is
 "yes". Identical content gets the same name and is skipped; changed content gets a new name,
 beside the old one. Every add is create-only, so nothing is ever overwritten (STO-3, STO-9).
+A history's source type is "google-doc-history", so histories can be found and removed.
 Each push then adds a record of what it sent, <prefix>/pushes/<time>-<random>.json, and keeps
 the same record in the data folder's pushes/, even when it stops partway.
 
@@ -49,14 +56,15 @@ import os
 import re
 import stat
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from diffdata import __version__
-from diffdata.common.config import Config, ConfigError, load_config
+from diffdata.common.config import Config, ConfigError, load_config, read_team_opted_out
 from diffdata.common.paths import find_git_root, synced_by
 from diffdata.discover import team_optouts
 from diffdata.discover.slack_inbox import applied_stamp
@@ -71,6 +79,7 @@ from diffdata.scrub.run import (
     OptedIn,
     ScrubError,
     is_link,
+    joins_known_to,
     make_copy,
     opted_in,
     read_comments,
@@ -95,11 +104,14 @@ CANVAS_COPY = re.compile(r"documents/current/slack-canvas_(?P<id>[A-Z0-9]+)\.md"
 # A Google Doc's current version and its comments (#147).
 DOC_COPY = re.compile(r"documents/current/google-doc_(?P<id>[A-Za-z0-9_-]{20,})\.md")
 COMMENTS_COPY = re.compile(r"documents/comments/google-doc_(?P<id>[A-Za-z0-9_-]{20,})\.md")
+# Its edit history (#175).
+HISTORY_COPY = re.compile(r"documents/history/google-doc_(?P<id>[A-Za-z0-9_-]{20,})\.md")
 # Each document copy's shape and the source a manifest gives it.
 DOCUMENT_COPIES = {
     "slack-canvas": CANVAS_COPY,
     "google-doc": DOC_COPY,
     "google-doc-comments": COMMENTS_COPY,
+    "google-doc-history": HISTORY_COPY,
 }
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # A manifest, and each entry in it, has exactly the fields a scrub writes.
@@ -112,6 +124,7 @@ HELD_IDS = {
     "slack-canvas": re.compile(r"[A-Z0-9]+"),
     "google-doc": re.compile(r"[A-Za-z0-9_-]{20,}"),
     "google-doc-comments": re.compile(r"[A-Za-z0-9_-]{20,}"),
+    "google-doc-history": re.compile(r"[A-Za-z0-9_-]{20,}"),
 }
 IP_ADDRESS = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
 # A canvas or doc copy's date is the day it last changed, from its header.
@@ -443,6 +456,8 @@ def object_name(prefix: str, copy: dict, text: str) -> str | None:
         return f"{prefix}/slack-canvas/{changed[1]}/{canvas['id']}.{digest}.md"
     if doc := DOC_COPY.fullmatch(path):
         return f"{prefix}/google-doc/{changed[1]}/{doc['id']}.{digest}.md"
+    if history := HISTORY_COPY.fullmatch(path):
+        return f"{prefix}/google-doc-history/{changed[1]}/{history['id']}.{digest}.md"
     comments = COMMENTS_COPY.fullmatch(path)
     return f"{prefix}/google-doc/{changed[1]}/{comments['id']}.comments.{digest}.md"
 
@@ -487,13 +502,19 @@ def still_scrubbed(text: str, scrubber: Scrubber, document: bool) -> bool:
 
 
 def plan(
-    config: Config, found: Settings, expected: str, opted: OptedIn, answered: str | None = None
-) -> tuple[dict, list[Upload], int]:
+    config: Config,
+    found: Settings,
+    expected: str,
+    opted: OptedIn,
+    answered: str | None = None,
+    joins_known: datetime | None = None,
+) -> tuple[dict, list[Upload], int, int]:
     """Every check on the copies, before anything is sent. `expected` is the left-out stamp
     worked out from config.toml and the saved data now (scrub/run.py), and `opted` what's
-    opted in now. Returns the manifest, what to send, and how many document copies were left
-    out for having no date. A copy is named by its place in the manifest, never by its path:
-    the manifest could have been edited."""
+    opted in now. `joins_known` is joins_known_to()'s, worked out now. Returns the manifest,
+    what to send, how many document copies were left out for having no date, and how many
+    histories the rules hold back now, though the scrub passed them. A copy is named by its
+    place in the manifest, never by its path: the manifest could have been edited."""
     data = config.data_dir
     manifest = read_manifest(data, answered)
     prefix = found.prefix(manifest["approved_for_release"])
@@ -535,7 +556,7 @@ def plan(
                 "would replace their name in the copies. Run uv run diffdata scrub again, then "
                 f"push. {NOTHING_SENT}"
             )
-    uploads, seen, undated = [], set(), 0
+    uploads, seen, undated, held_now = [], set(), 0, 0
     for number, copy in enumerate(manifest["copies"], start=1):
         which = f"Copy {number} in {SCRUBBED}/{MANIFEST}"
         path = copy["path"]
@@ -567,6 +588,17 @@ def plan(
                 f"scrub again. {NOTHING_SENT}"
             )
         seen.add(path)
+        made_now = None
+        if copy["source"] in (docs.SOURCE, docs.COMMENTS, docs.HISTORY):
+            source = originals.get((copy["source"], copy["id"]))
+            if source is not None:
+                opted_out = set(config.slack_opted_out)
+                made_now = make_copy(source, data, people, scrubber, opted_out, rows, joins_known)[
+                    0
+                ]
+            if made_now is None and copy["source"] == docs.HISTORY:
+                held_now += 1
+                continue
         content = read_plain(scrubbed, path)
         if content is None:
             raise PushError(f"{which} is missing or isn't a plain file. {NOTHING_SENT}")
@@ -601,25 +633,18 @@ def plan(
                     f"{which} has a header that doesn't name its canvas or doc. Run uv run "
                     f"diffdata scrub again. {NOTHING_SENT}"
                 )
-        if copy["source"] in (docs.SOURCE, docs.COMMENTS):
-            source = originals.get((copy["source"], copy["id"]))
-            made = None
-            if source is not None:
-                made = make_copy(source, data, people, scrubber, set(config.slack_opted_out), rows)[
-                    0
-                ]
-            if made != text:
-                raise PushError(
-                    f"{which} isn't what a scrub makes from its doc now: the doc, its comments, "
-                    f"the people list or slack_opted_out may have changed since. Run uv run "
-                    f"diffdata scrub again, then push. {NOTHING_SENT}"
-                )
+        if copy["source"] in (docs.SOURCE, docs.COMMENTS, docs.HISTORY) and made_now != text:
+            raise PushError(
+                f"{which} isn't what a scrub makes from its doc now: the doc, its comments, "
+                f"the people list or slack_opted_out may have changed since. Run uv run "
+                f"diffdata scrub again, then push. {NOTHING_SENT}"
+            )
         name = object_name(prefix, copy, text)
         if name is None:
             undated += 1
             continue
         uploads.append(Upload(copy, name, content))
-    return manifest, uploads, undated
+    return manifest, uploads, undated, held_now
 
 
 def still_opted_in(config: Config, copy: dict) -> bool:
@@ -670,9 +695,10 @@ def stopped(e: Exception) -> str:
 
 class Report(str):
     """The push's report. `complete` is True when every passed copy was sent (or was in the
-    store already): only then does `diffdata push` offer clean-history (#150, D8). `short` is
-    what `diffdata export` shows instead: it also has every copy not sent, and the label (#172,
-    must-refuse 1 and 2)."""
+    store already), apart from edit histories held back at the push, which the report counts
+    and which don't make a push incomplete (#175): only then does `diffdata push` offer
+    clean-history (#150, D8). `short` is what `diffdata export` shows instead: it also has
+    every copy not sent, and the label (#172, must-refuse 1 and 2)."""
 
     complete: bool = False
     short: str = ""
@@ -703,11 +729,19 @@ def push(
     except team_optouts.ListError as e:
         raise PushError(str(e)) from None
     with holding_lock(config.data_dir):
+        # Histories need the newest list (#175). Anyone new on it changes `expected` below, so
+        # plan() stops the push. If it can't be fetched, only the histories aren't sent.
+        fresh = team_optouts.refetch(config)
+        opted_out = (*config.slack_opted_out, *read_team_opted_out(config.data_dir))
+        config = replace(config, slack_opted_out=tuple(dict.fromkeys(opted_out)))
         try:
-            expected = saved_left_out(config)[2]
+            late, held_after, expected = saved_left_out(config)
+            joins_known = joins_known_to(config, fresh, late, held_after)
         except ScrubError as e:
             raise PushError(f"{e} {NOTHING_SENT}") from e
-        manifest, uploads, undated = plan(config, found, expected, opted_in(config), answered)
+        manifest, uploads, undated, held_now = plan(
+            config, found, expected, opted_in(config), answered, joins_known
+        )
         if not manifest["approved_for_release"] and config.store_send_not_approved != "yes":
             raise PushError(
                 "These copies are marked not approved for release: names of people who aren't "
@@ -805,18 +839,33 @@ def push(
                 f"record wasn't. Run again: the copies are skipped and the record is added. {kept}"
             ) from None
 
-    added, skipped = results.count("added"), results.count("exists")
+    # Histories are counted on their own (#175).
+    is_history = [upload.copy["source"] == docs.HISTORY for upload in uploads]
+    copies = Counter(zip(is_history, results, strict=True))
+    added, skipped = copies[False, "added"], copies[False, "exists"]
+    held = Counter(entry["source"] == docs.HISTORY for entry in manifest["held_back"])
+    histories = [
+        f"{count} {what}"
+        for count, what in (
+            (copies[True, "added"], "added"),
+            (copies[True, "exists"], "already there"),
+            (held[True] + held_now, "held back and not sent"),
+        )
+        if count
+    ]
     report = [
         f"{added} scrubbed copy(ies) added to the store, and {skipped} skipped because the store "
         "already had a file by that name, which holds the copy's content hash."
     ]
     not_sent = []  # in both reports
-    if held := len(manifest["held_back"]):
-        not_sent.append(f"{held} copy(ies) the scrub held back were not sent.")
+    if held[False]:
+        not_sent.append(f"{held[False]} copy(ies) the scrub held back were not sent.")
     if undated:
         not_sent.append(
             f"{undated} canvas or doc copy(ies) had no last_changed date and were not sent."
         )
+    if histories:
+        not_sent.append(f"Edit histories: {', '.join(histories)}.")
     report += not_sent
     report.append(
         "These copies are marked not approved for release, and went to the not-approved part of "

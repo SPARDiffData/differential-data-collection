@@ -47,7 +47,8 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 
 from diffdata.collect.gdocs_changelog import DocState, edit_events, iso
@@ -59,8 +60,10 @@ from diffdata.common.documents import (
     DocumentError,
     Event,
     Version,
+    document_dir,
     documents_dir,
     exact,
+    keep_changes,
     save_raw,
     write_document,
 )
@@ -85,6 +88,11 @@ CO_WRITING = timedelta(minutes=5)
 LARGE_DELETION = 100
 # Google puts this in front of the changelog's JSON so a browser won't run it as a script.
 XSSI_PREFIX = ")]}'"
+# Changelog ops that change no text, though the replay doesn't use them: add, update, delete or
+# tether an entity (an image, a list), and nothing at all. Any other op the replay doesn't know
+# (such as one that restores an older version) could change the text, so a doc with one has no
+# complete history (complete_history).
+NO_TEXT_OPS = {"ae", "ue", "de", "te", "null"}
 REPLY_TYPES = {"resolve": "resolve", "reopen": "reopen"}
 # One page of a Drive list: comments.json, comments-2.json, revisions.json and so on.
 PAGE = re.compile(r"(comments|revisions)(?:-(\d+))?\.json")
@@ -535,6 +543,61 @@ def read(folder: Path, fetches: list[Fetch]) -> Reading | None:
         tags={"history": history},
     )
     return Reading(document, versions, events, history, warnings)
+
+
+def complete_history(data: Path, doc_id: str) -> tuple[list[tuple[str, str]], datetime] | None:
+    """A doc's whole edit history, for its scrubbed copy (#175): each version as (its time, its
+    text), oldest first, and when the doc was last edited. None unless all of this is sure:
+      - the newest saved changelog has every revision from 1 to the newest one Drive listed
+        in that fetch, which was made exactly at the doc's modified time (as
+        google_fetch.current_text() checks it), and it doesn't start from text made earlier
+      - every later fetch that read the doc found that same modified time, and the newest
+        fetch did read it
+      - the replay knew every op that could change the text, and gave no warning
+      - every version comes from that replay, none from a Drive revision or our own snapshot,
+        and they're in time order"""
+    from diffdata.collect import google_fetch  # imported here: it imports this file
+
+    try:
+        folder = document_dir(data, SOURCE, doc_id)
+        fetches, unreadable, _ = read_fetches(folder)
+        read_ok = [f for f in fetches if "access.json" not in f.files]
+        logs = [n for n, f in enumerate(read_ok) if "changelog.json" in f.files]
+        if unreadable or not logs or read_ok[-1] is not fetches[-1]:
+            return None
+        newest = read_ok[logs[-1]]
+        modified = google_fetch.modified_time(newest)
+        last = google_fetch.newest_listed([r for _, r in newest.pages("revisions")])
+        changelog = newest.json("changelog.json")
+        if not (
+            google_fetch.same_time(modified, last.get("modifiedTime"))
+            and google_fetch.complete(changelog, int(last["id"]))
+            and all(
+                google_fetch.same_time(modified, google_fetch.modified_time(f))
+                for f in read_ok[logs[-1] :]
+            )
+        ):
+            return None
+        edits = edit_events(changelog)
+        if any(
+            (e["kind"] == "other" and e["op_type"] not in NO_TEXT_OPS)
+            or (e["source"] == "snapshot" and (e.get("text") or "").strip())
+            for e in edits
+        ):
+            return None
+        reading = read(folder, fetches)
+        if reading is None or reading.history != "changelog" or reading.replay_warnings:
+            return None
+        times = [exact(v.made_at) for v in reading.versions]
+        if not all(v.raw.endswith("/changelog.json") for v in reading.versions) or any(
+            later <= earlier for earlier, later in pairwise(times)
+        ):
+            return None
+        edited = max(e["ts_ms"] for e in edits if e["source"] == "changelog")
+        kept = [(event["at"], text) for event, text in keep_changes(reading.versions)]
+        return kept, datetime.fromtimestamp(edited / 1000, UTC)
+    except Exception:  # raw in any shape we don't expect: not sure, so no history
+        return None
 
 
 def build(data: Path) -> Counter:

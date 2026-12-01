@@ -6,6 +6,7 @@ Under the data folder:
   scrubbed/documents/current/slack-canvas_<canvas ID>.md
   scrubbed/documents/current/google-doc_<doc ID>.md    a doc's current version (#147)
   scrubbed/documents/comments/google-doc_<doc ID>.md   its comments (scrub/docs.py)
+  scrubbed/documents/history/google-doc_<doc ID>.md    its edit history (#175)
   scrubbed/manifest.json   each copy with its hash and checks, and the copies held back
   private/people.toml      who's who (people.py), never in a scrubbed copy
   private/people-numbers.json  every [Person N] given, to catch someone lost from the list
@@ -17,6 +18,13 @@ every copy in scrubbed-in-progress/ and swaps that in for scrubbed/ only once ev
 done. If anything fails, both folders and the flags are removed, so an old copy of a source
 that's no longer opted in can't linger. A copy the last check finds anything left in isn't written:
 the manifest lists it as held back.
+
+Nobody has to read the edit histories before they're uploaded, so their flags aren't in flags.md
+or counted for review, and they're held back more readily (#175): all of them unless
+joins_known_to() can rule out anyone who opted out or joined late, and any one that isn't
+complete and current, is too big, has an edit newer than the joins we know of, or whose doc has a
+secret, or a copy that's held back. Why is only ever given in general words, so it can't show
+that someone opted out or joined late. The other copies are the same either way.
 
 A scrub writes only in scrubbed/, scrubbed-in-progress/ and private/. If any of them is a
 link or holds one, it stops before writing anything, and so it does if scrubbed/ or
@@ -35,11 +43,13 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from diffdata import __version__
 from diffdata.collect import slack_canvas
-from diffdata.common.config import Config
+from diffdata.collect.google_doc import complete_history
+from diffdata.common.config import NO_NOTICE, Config, channel_name, read_team_opted_out
 from diffdata.common.documents import document_dir, documents_dir
 from diffdata.consent import approvals
 from diffdata.discover import slack_state
@@ -92,12 +102,12 @@ DOC_ID = re.compile(r"[A-Za-z0-9_-]{20,}")
 # Every folder and file a scrub makes in scrubbed/ and scrubbed-in-progress/, the folders
 # it replaces, including a temporary file a run cut short left where it writes. Anything
 # else stops the run, except what Finder and File Explorer add to a folder someone opens.
-FOLDERS = re.compile(r"slack(?:/export(?:/[A-Z0-9]+)?)?|documents(?:/current|/comments)?")
+FOLDERS = re.compile(r"slack(?:/export(?:/[A-Z0-9]+)?)?|documents(?:/current|/comments|/history)?")
 MADE = re.compile(
     r"manifest\.json|slack/export/[A-Z0-9]+/\d{4}-\d{2}-\d{2}\.md"
     r"|documents/current/slack-canvas_[A-Z0-9]+\.md"
-    r"|documents/(?:current|comments)/google-doc_[A-Za-z0-9_-]{20,}\.md"
-    r"|(?:(?:slack/export/[A-Z0-9]+|documents/current|documents/comments)/)?\.writing-[^/]+"
+    r"|documents/(?:current|comments|history)/google-doc_[A-Za-z0-9_-]{20,}\.md"
+    r"|(?:(?:slack/export/[A-Z0-9]+|documents/(?:current|comments|history))/)?\.writing-[^/]+"
 )
 SYSTEM_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 FLAG_KINDS = {
@@ -113,10 +123,21 @@ NOTE = (
     f"{RULES_RELEASE}, run in Python, and a randomness check), meeting links, phone "
     "numbers, emails, Slack IDs, mentions and the names in the people list. Google Docs: "
     "the current version and the comments, with each comment's author from the people "
-    "list and comments by people who opted out left out; their versions and suggestions "
-    "aren't sent yet. Not checked yet: names of people who aren't in the people list, and "
+    "list and comments by people who opted out left out. Their edit histories too, unless "
+    "held back: every version, with its time in the header and no editor names or IDs. The "
+    "histories are scrubbed automatically, nobody has to read them before upload, they "
+    "include deleted text, and the scrub can miss things. Suggestions aren't sent yet. "
+    "Not checked yet: names of people who aren't in the people list, and "
     "links that open the original (a doc shared with anyone who has the link, a Slack file)."
 )
+# Why a history is held back. The first is the same whatever the reason, so it can't show that
+# someone opted out or joined late.
+NOT_ALLOWED = "the checks that edit histories need didn't all pass"
+NOT_COMPLETE = "its complete, current edit history isn't saved"
+NOT_PASSED = "its doc's current text or comments were held back"
+HAS_SECRET = "there may be a secret in its doc, its comments or its history"
+TOO_BIG = "its edit history is too big"
+NOT_APART = "its versions can't be kept apart safely"
 FLAGS_HEADER = """\
 # Flags from the last scrub
 
@@ -132,9 +153,11 @@ either way; look at the original if you need to know what it was."""
 
 class Report(str):
     """The scrub's report. `short` is what `diffdata export` shows instead: it also has every
-    problem and warning (#172, must-refuse 1 and 2)."""
+    problem and warning (#172, must-refuse 1 and 2). `histories` is its line on edit
+    histories, in counts only, or empty if no Google Doc has a copy (#175)."""
 
     short: str = ""
+    histories: str = ""
 
 
 class ScrubError(Exception):
@@ -143,8 +166,8 @@ class ScrubError(Exception):
 
 @dataclass(frozen=True)
 class Source:
-    # "slack" for a day file, "slack-canvas" for a canvas clean copy, "google-doc" for a
-    # doc's clean copy, or "google-doc-comments" for its events.jsonl
+    # "slack" for a day file, "slack-canvas" for a canvas clean copy, "google-doc" or
+    # "google-doc-history" for a doc's clean copy, or "google-doc-comments" for its events.jsonl
     kind: str
     id: str  # the channel ID and day, or the canvas or doc ID
     original: Path
@@ -193,7 +216,7 @@ def sources(config: Config, opted: OptedIn | None = None) -> tuple[list[Source],
             if DAY.fullmatch(day.stem):
                 copy = f"slack/export/{channel_id}/{day.name}"
                 found.append(Source("slack", f"{channel_id}/{day.stem}", day, copy))
-    skipped, with_comments = 0, set()
+    skipped, seen_docs = 0, set()
     for path in sorted((documents_dir(data) / "current").glob("*.md")):
         # <source>_<title>_<id>.md: neither the source nor the title holds a _
         parts = path.stem.split("_", 2)
@@ -209,20 +232,26 @@ def sources(config: Config, opted: OptedIn | None = None) -> tuple[list[Source],
             doc_id = parts[2]
             copy = f"documents/current/{docs.SOURCE}_{doc_id}.md"
             found.append(Source(docs.SOURCE, doc_id, path, copy))
-            events = document_dir(data, docs.SOURCE, doc_id) / "events.jsonl"
             # Two clean copies of one doc (an old title left behind) are both held back as
-            # a clash; its comments get one copy either way.
-            if events.is_file() and doc_id not in with_comments:
-                with_comments.add(doc_id)
+            # a clash; its comments get one copy either way, and its history is held back once.
+            if doc_id in seen_docs:
+                continue
+            seen_docs.add(doc_id)
+            events = document_dir(data, docs.SOURCE, doc_id) / "events.jsonl"
+            if events.is_file():
                 comments = f"documents/comments/{docs.SOURCE}_{doc_id}.md"
                 found.append(Source(docs.COMMENTS, doc_id, events, comments))
+            history = f"documents/history/{docs.SOURCE}_{doc_id}.md"
+            found.append(Source(docs.HISTORY, doc_id, path, history))
         else:
             skipped += 1
     return found, skipped
 
 
-def scrub(config: Config) -> Report:
-    """Make every scrubbed copy, all or nothing. Returns the report, which gives counts only."""
+def scrub(config: Config, fresh: bool = False) -> Report:
+    """Make every scrubbed copy, all or nothing. Returns the report, which gives counts only.
+    `fresh`: whether team_optouts.refetch() just worked, with `config` read after it. Without
+    it, every edit history is held back (#175)."""
     data = config.data_dir
     if not data.is_dir():
         raise ScrubError("The data folder doesn't exist yet. Run /slack-export first.")
@@ -245,7 +274,7 @@ def scrub(config: Config) -> Report:
             f"neither is running, delete {PRIVATE}/{LOCK} in your data folder and run again."
         ) from None
     try:
-        return make_copies(config, earlier)
+        return make_copies(config, earlier, fresh)
     except Exception as e:
         raise ScrubError(stopped(e, clear(data))) from e
     except BaseException:  # Ctrl+C
@@ -275,11 +304,52 @@ def saved_left_out(config: Config) -> tuple[dict[str, set[str]], dict[str, tuple
     return late, held_after, left_out_stamp(set(config.slack_opted_out), late, held_after)
 
 
-def make_copies(config: Config, earlier: bool) -> Report:
+def joins_known_to(
+    config: Config,
+    fresh: bool,
+    late: dict[str, set[str]],
+    held_after: dict[str, tuple[int, int]],
+) -> datetime | None:
+    """Whether edit histories are allowed at all (#175): None holds back every one. The scrub
+    and the push each work it out for themselves. `late` and `held_after` are from
+    saved_left_out(). None if:
+      - the team's opt-out list couldn't be fetched again just now (`fresh`)
+      - anyone is on it or in slack_opted_out, or joined any saved channel after its notice,
+        including a channel since taken off slack_channels
+      - that can't be checked: a listed channel with a notice has no saved reads, or a saved
+        channel's newest run is incomplete, or older than its notice. A join could be missing.
+    Otherwise, when the joins are known up to: the earliest point any saved channel's messages
+    are held back from (an hour before its newest complete run, slack_joins.py). A doc edited
+    after that is held back, since whoever edited it may have joined since. A channel set to
+    "none" has no joins to check."""
+    if not fresh or config.slack_opted_out or read_team_opted_out(config.data_dir):
+        return None
+    if any(late.values()):
+        return None
+    names, notices = run_channel_names(config.data_dir), dict(config.slack_notices)
+    saved = {*late, *(channel_name(names[c]) for c in late if c in names)}
+    listed = config.listed_channels or config.slack_channels + config.slack_channel_ids
+    if any(c not in saved and notices.get(c) != NO_NOTICE for c in listed):
+        return None
+    points, outcomes = slack_state.start_points(inbox_dir(config.data_dir))
+    known = datetime.max.replace(tzinfo=UTC)
+    for channel, after in held_after.items():
+        newest = max((run for c, run in outcomes if c == channel), default=None)
+        if newest is None or outcomes[channel, newest] is not None:
+            return None
+        began = slack_state.start_time(points[channel])
+        if began is None or (int(began.timestamp()), 0) < after:
+            return None
+        known = min(known, datetime.fromtimestamp(after[0], UTC))
+    return known
+
+
+def make_copies(config: Config, earlier: bool, fresh: bool) -> Report:
     data = config.data_dir
     opted_out = set(config.slack_opted_out)
     stores = sorted((slack_dir(data) / "store").glob("*/messages.jsonl"))
     late, held_after, expected = saved_left_out(config)
+    joins_known = joins_known_to(config, fresh, late, held_after)
     # Read once, before anything is checked or copied, and written into the manifest as it
     # was read: a build finishing during the scrub then makes the manifest stale, never
     # current (store/push.py compares the two).
@@ -357,7 +427,7 @@ def make_copies(config: Config, earlier: bool) -> Report:
             scrubbed, why, found_flags = None, "two originals would make this one copy", []
         else:
             scrubbed, why, found_flags, dropped = make_copy(
-                source, data, people, scrubber, opted_out, comment_rows
+                source, data, people, scrubber, opted_out, comment_rows, joins_known
             )
             left_out += dropped
         if why is not None:
@@ -376,7 +446,8 @@ def make_copies(config: Config, earlier: bool) -> Report:
                 "flags": len(found_flags),
             }
         )
-        flags += [(source.copy, flag) for flag in found_flags]
+        if source.kind != docs.HISTORY:  # nobody has to read a history (#175)
+            flags += [(source.copy, flag) for flag in found_flags]
 
     manifest = {
         "tool": f"diffdata {__version__}",
@@ -400,17 +471,30 @@ def make_copies(config: Config, earlier: bool) -> Report:
             f", {kinds[docs.SOURCE]} Google Doc(s) and {kinds[docs.COMMENTS]} Google Doc "
             "comments copy(ies)"
         )
+    # Counted on their own (#175): the producer doesn't have to read the histories.
+    ready = kinds[docs.HISTORY]
+    to_read = len(copies) - ready
+    histories_held = sum(h["source"] == docs.HISTORY for h in held)
+    histories = []
+    if ready:
+        histories.append(
+            f"{ready} ready to upload. They're scrubbed automatically, so you don't need to "
+            "read them."
+        )
+    if histories_held:
+        histories.append(f"{histories_held} held back.")
+    histories_line = f"Edit histories: {' '.join(histories)}" if histories else ""
     report = [
-        f"{len(copies)} scrubbed copy(ies): {kinds['slack']} Slack day file(s)"
+        f"{to_read} scrubbed copy(ies): {kinds['slack']} Slack day file(s)"
         f"{',' if with_docs else ' and'} {kinds[slack_canvas.SOURCE]} canvas(es){with_docs}, "
         f"with {len(flags)} flag(s) for review."
     ]
     if flags:
         report.append(f"What was flagged is in {PRIVATE}/{FLAGS} in your data folder.")
     problems = []  # in both reports
-    if held:
+    if others_held := len(held) - histories_held:
         problems.append(
-            f"{len(held)} copy(ies) held back, with no file written: see "
+            f"{others_held} copy(ies) held back, with no file written: see "
             f"{SCRUBBED}/manifest.json for why."
         )
     if left_out:
@@ -428,6 +512,8 @@ def make_copies(config: Config, earlier: bool) -> Report:
             "docs listed in config.toml got a copy."
         )
     report += problems
+    if histories_line:
+        report.append(histories_line)
     report.append(f"The people list has {len(people.people)} people, {new} of them new.")
     report.append(
         "These copies are not approved for release: names of people who aren't in the "
@@ -437,13 +523,14 @@ def make_copies(config: Config, earlier: bool) -> Report:
     done = Report("\n".join(report))
     done.short = "\n".join(
         [
-            f"{len(copies)} {'copy' if len(copies) == 1 else 'copies'}, {len(flags)} "
+            f"{to_read} {'copy' if to_read == 1 else 'copies'}, {len(flags)} "
             f"{'flag' if len(flags) == 1 else 'flags'}. These copies are not approved for release.",
             *problems,
             "The scrub can miss names of people who aren't in the people list, and links that "
             "open the original.",
         ]
     )
+    done.histories = histories_line
     return done
 
 
@@ -467,13 +554,21 @@ def make_copy(
     scrubber: Scrubber,
     opted_out: set[str],
     comment_rows: dict[str, list[dict] | None],
+    joins_known: datetime | None = None,
 ) -> tuple[str | None, str | None, list[Flag], int]:
     """One source's scrubbed copy. Returns its text (None if it gets no copy and isn't held
     back: a doc with no comments), why it's held back (None if it isn't), its flags, and how
     many comments were left out because their author opted out. Push uses this too, to check a
-    doc's copies are what a scrub makes from the doc now."""
+    doc's copies are what a scrub makes from the doc now. `joins_known` is joins_known_to()'s."""
     author_flags, dropped = [], 0
-    if source.kind == docs.COMMENTS:
+    secrets_before = scrubber.secrets_found
+    if source.kind == docs.HISTORY:
+        # Scrubs the doc's other copies too, so a secret in them is counted.
+        others = (people, scrubber, opted_out, comment_rows)
+        text, why = history_text(source, data, joins_known, *others)
+        if text is None:
+            return None, why, [], 0
+    elif source.kind == docs.COMMENTS:
         rows, meta = comment_rows.get(source.id), read_meta(data, source.id)
         if rows == []:
             return None, None, [], 0
@@ -510,11 +605,48 @@ def make_copy(
         new = docs.from_fields(header, text)
         if new is None:
             return None, "its text can't be scrubbed as one", [], 0
+        if source.kind == docs.HISTORY:
+            if scrubber.secrets_found != secrets_before:
+                return None, HAS_SECRET, [], 0
+            if not docs.versions_apart(new, new.body):
+                return None, NOT_APART, [], 0
         scrubbed = docs.join(new)
         left = scrubber.leftovers(text)
     if left:
         return None, "the last check found " + " and ".join(left), [], dropped
     return scrubbed, None, author_flags + found, dropped
+
+
+def history_text(
+    source: Source, data: Path, joins_known: datetime | None, *others
+) -> tuple[str | None, str | None]:
+    """A doc's history copy before its text is scrubbed, or None and why it's held back (#175).
+    `others`: the rest of what make_copy() needs, to check the doc's other copies."""
+    if joins_known is None:
+        return None, NOT_ALLOWED
+    found = complete_history(data, source.id)
+    if found is None:
+        return None, NOT_COMPLETE
+    versions, edited = found
+    if edited > joins_known:
+        return None, NOT_ALLOWED
+    if (
+        len(versions) > docs.MAX_VERSIONS
+        or sum(len(text.encode("utf-8")) for _, text in versions) > docs.MAX_HISTORY_BYTES
+    ):
+        return None, TOO_BIG
+    copies = [p.stem.split("_", 2) for p in source.original.parent.glob(f"{docs.SOURCE}_*.md")]
+    events = document_dir(data, docs.SOURCE, source.id) / "events.jsonl"
+    if sum(parts[2:] == [source.id] for parts in copies) != 1 or any(
+        make_copy(Source(kind, source.id, path, ""), data, *others)[1] is not None
+        for kind, path in ((docs.SOURCE, source.original), (docs.COMMENTS, events))
+    ):
+        return None, NOT_PASSED
+    current = docs.split(source.original.read_bytes().decode("utf-8"))
+    if current is None or current.body != "\n" + versions[-1][1]:
+        return None, NOT_COMPLETE  # the current text isn't the history's last version
+    text = docs.history_copy(source.id, docs.title(current) or source.id, versions)
+    return (text, None) if text is not None else (None, NOT_APART)
 
 
 def read_meta(data: Path, doc_id: str) -> dict | None:

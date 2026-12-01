@@ -22,7 +22,7 @@ from diffdata.common import setup as producer_setup
 from diffdata.common.config import Config, ConfigError, load_config, user_config_file
 from diffdata.common.paths import UnsafeDataDirError
 from diffdata.consent import review
-from diffdata.discover import slack_export, slack_inbox
+from diffdata.discover import slack_export, slack_inbox, team_optouts
 from diffdata.scrub import run as scrub_run
 from diffdata.store import admin as store_admin
 from diffdata.store import push as store_push
@@ -440,7 +440,9 @@ def google_docs_sign_in(config: Config) -> str:
 
 def run_scrub() -> int:
     try:
-        report = scrub_run.scrub(load_config())
+        # Edit histories are copied only with the newest opt-out list (#175).
+        fresh = team_optouts.refetch(load_config())
+        report = scrub_run.scrub(load_config(), fresh)
     except (ConfigError, UnsafeDataDirError, scrub_run.ScrubError) as e:
         print(f"diffdata scrub: {e}", file=sys.stderr)
         return 1

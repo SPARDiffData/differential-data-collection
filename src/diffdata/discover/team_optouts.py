@@ -168,6 +168,21 @@ def fetch_list(config: Config, closes: datetime | None, fetch: Fetcher | None = 
     )
 
 
+def refetch(config: Config) -> bool:
+    """Fetch the team's list again, with the same checks as an export's start, and add it to
+    the saved one (#175). Returns whether that worked. Google Docs edit histories are scrubbed
+    and sent only if it did: False without a team folder, or if anything at all goes wrong.
+    The caller then reads config.toml or the saved list again."""
+    if not config.store_bucket.strip() or not config.store_folder.strip():
+        return False
+    try:
+        notices = {str(n): notice for n, (_, notice) in enumerate(config.slack_notices)}
+        fetch_list(config, check_windows(notices, datetime.now(UTC)))
+    except Exception:
+        return False
+    return True
+
+
 def gcs_fetch(bucket: str, key: dict, name: str) -> tuple[bytes, datetime] | None:
     from diffdata.store.gcs import fetch  # only here: Google's library loads for a real run
 
