@@ -1,4 +1,4 @@
-# Runs install.ps1's tests as a throwaway non-admin Windows user (#150, PR C; Lachlan's choice
+# Runs the tests of install.ps1 and dry-run.ps1 as a throwaway non-admin Windows user (#150, PR C; Lachlan's choice
 # (b), 2026-11-26). GitHub's Windows runners are elevated, so install.ps1 stops at its
 # administrator refusal there; as this user, it reaches the folder, team-file and setup checks
 # (must-refuse 12 to 14), and finding the team file in Downloads (#128, must-refuse 7).
@@ -35,7 +35,7 @@ try {
         '@echo off',
         "cd /d `"$work`"",
         'set DIFFDATA_CI_NONADMIN=1',
-        "`"$python`" -m pytest tests/test_install.py -k ps1 -p no:cacheprovider -rs -q > `"$out\log.txt`" 2>&1",
+        "`"$python`" -m pytest tests/test_install.py tests/test_dry_run.py -k ps1 -p no:cacheprovider -rs -q > `"$out\log.txt`" 2>&1",
         "echo %ERRORLEVEL% > `"$out\code.txt`""
     )
     Set-Content -LiteralPath $runner -Value ($lines -join "`r`n") -Encoding ASCII
