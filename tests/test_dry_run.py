@@ -45,6 +45,8 @@ def check_moved(home: Path, out: str, *names: str) -> str:
     """The run name, once every folder in `names` was renamed with its file, and nothing else
     is in the home."""
     run = re.search(rf"RUN-NAME: ({RUN})\s", out)[1]
+    again = out.index("run the dry-run line again")
+    assert again < out.index("Anything already moved") < out.index("INSTALLER")
     assert sorted(p.name for p in home.iterdir()) == sorted(f"{n}-before-{run}" for n in names)
     for name in names:
         kept = home / f"{name}-before-{run}" / "kept.txt"
@@ -120,6 +122,7 @@ def test_sh_moves_links_without_touching_what_they_point_to(home):
         ({}, {"CLAUDECODE": ""}, "not through Claude"),
         ({}, {"HOME": ""}, "home folder"),
         ({}, {"HOME": "/no-such-home"}, "home folder"),
+        ({}, {"HOME": "home"}, "home folder"),  # the fake home, as a relative path
     ],
 )
 def test_sh_stops_before_it_moves_anything(home, stubs, env, words):

@@ -55,6 +55,8 @@ main() {
     fi
   done
   printf 'RUN-NAME: %s\n' "$run"
+  printf 'If the installer stops, fix the problem, then run the dry-run line again, not the install line.\n'
+  printf 'Anything already moved keeps its new name.\n'
   DIFFDATA_REPO="$HOME/ddc-$run" bash -c "$installer" install.sh "$@" </dev/null
 }
 

@@ -57,6 +57,8 @@
         }
     }
     Write-Host "RUN-NAME: $run"
+    Write-Host 'If the installer stops, fix the problem, then run the dry-run line again, not the install line.'
+    Write-Host 'Anything already moved keeps its new name.'
     $before = $env:DIFFDATA_REPO
     try {
         $env:DIFFDATA_REPO = Join-Path $UserFolder "ddc-$run"
