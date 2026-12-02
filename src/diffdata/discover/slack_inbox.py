@@ -561,6 +561,32 @@ def unreadable_dir(data: Path) -> Path:
     return slack_dir(data) / "unreadable-canvases"
 
 
+def unreadable_after_last_build(data: Path) -> set[str]:
+    """The canvases the newest built run, not a test, recorded as couldn't be read (#179).
+    The export opens no canvas round just for them, since it would fail the same way. A round
+    opened for another canvas still tries them, and so does the next export."""
+    newest: dict | None = None
+    for path in (slack_dir(data) / "runs").glob("*.json"):
+        try:
+            run = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not (
+            isinstance(run, dict)
+            and run.get("closed_why") == "built"
+            and run.get("test") is False
+            and isinstance(run.get("run_id"), str)
+            and re.fullmatch(r"\d{8}T\d{6}Z", run["run_id"])
+        ):
+            continue
+        if newest is None or str(run.get("closed_at", "")) > str(newest.get("closed_at", "")):
+            newest = run
+    if newest is None:
+        return set()
+    recorded = unreadable_dir(data) / newest["run_id"]
+    return {p.stem for p in recorded.glob("*.json") if CANVAS_ID.fullmatch(p.stem)}
+
+
 def canvas_unreadable(
     config: Config, canvas_id: str, kind: str, now: datetime | None = None
 ) -> str:

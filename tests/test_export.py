@@ -440,6 +440,26 @@ def test_fetched_docs_dont_show_as_not_fetched(world):
     assert "read: 1" in results(w) and "Not read on this export" not in results(w)
 
 
+def test_a_canvas_the_last_run_couldnt_read_gets_no_new_round(world, monkeypatch):
+    # #179: a new round would fail on it the same way. The next export tries it again.
+    w = world(["y", "", "push"])
+    w.approve_at_review = [{"F0FAKE001", "F0FAKE002"}]
+    unreadable = {"F0FAKE001"}
+    monkeypatch.setattr(export.slack_inbox, "unreadable_after_last_build", lambda d: unreadable)
+    assert run(w) == 0
+    assert w.calls.count("claude") == 2  # the export, then one round for F0FAKE002 only
+    assert "collect 1 approved canvas(es)" in w.asked[1]
+
+
+def test_no_round_when_every_waiting_canvas_couldnt_be_read(world, monkeypatch):
+    w = world(["y", "push"])
+    w.approve_at_review = [{"F0FAKE001", "F0FAKE002"}]
+    unreadable = {"F0FAKE001", "F0FAKE002"}
+    monkeypatch.setattr(export.slack_inbox, "unreadable_after_last_build", lambda d: unreadable)
+    assert run(w) == 0
+    assert w.calls == ["claude test", "claude", "review", "scrub", "push", "clean-history"]
+
+
 def test_the_rounds_stop_after_three(world):
     w = world(["y", "", "", "", "push"])
     w.approve_at_review = [{"F0FAKE001"}, {"F0FAKE002"}, {"F0FAKE003"}, {"F0FAKE004"}]

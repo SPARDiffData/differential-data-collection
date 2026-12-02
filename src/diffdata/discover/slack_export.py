@@ -58,6 +58,10 @@ from diffdata.discover.slack_inbox import (
 from diffdata.discover.slack_joins import is_held, late_joiners, left_out_stamp
 from diffdata.discover.slack_parse import OPTED_OUT_NAME, parse_result, permalink, to_markdown
 
+# What a producer runs to withdraw a canvas Slack refused or couldn't find (#179). The review
+# asks only about new items, so it can't do this.
+WITHDRAW = "uv run diffdata consent withdraw"
+
 
 def saved_records(data: Path, inbox: dict[str, tuple]) -> dict[str, list[dict] | None]:
     """Each channel's saved messages, for the late-joiner check (slack_joins.py). A channel
@@ -260,13 +264,14 @@ def build(config: Config) -> str:
             if len(unreadable) == 1:
                 report.append(
                     "1 canvas couldn't be read: Slack refused access or couldn't find it. If it "
-                    "was deleted or you no longer have access, withdraw it at the next review."
+                    "was deleted or you no longer have access, withdraw it after this export "
+                    f"with: {WITHDRAW}"
                 )
             elif unreadable:
                 report.append(
                     f"{len(unreadable)} canvases couldn't be read: Slack refused access or "
                     "couldn't find them. If they were deleted or you no longer have access, "
-                    "withdraw them at the next review."
+                    f"withdraw them after this export with: {WITHDRAW}"
                 )
         report += start_point_report(run.run_id, list(run.channels), outcomes)
         close_run(data, run, "built")

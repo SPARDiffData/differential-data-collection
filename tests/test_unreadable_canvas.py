@@ -38,7 +38,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures" / "slack"
 WARNING = (
     "1 canvas couldn't be read: Slack refused access or couldn't find it. If it was deleted "
-    "or you no longer have access, withdraw it at the next review."
+    "or you no longer have access, withdraw it after this export with: uv run diffdata "
+    "consent withdraw"
 )
 # What Claude Code shows when the canvas read itself fails, made up in the observed shape.
 SLACK_ERROR = "Failed to run tool: execution_failed: access_denied"
@@ -364,3 +365,36 @@ def test_the_warning_is_never_left_out_of_the_short_message():
     routine = step[step.index("Leave out only these routine lines") :].split(".")[0]
     assert "couldn't be read" not in routine
     assert "couldn't be read: Slack refused access" in WARNING
+
+
+def test_only_the_newest_built_run_not_a_test_counts_for_the_rounds(tmp_path):
+    from diffdata.discover.slack_inbox import slack_dir, unreadable_after_last_build
+
+    data = tmp_path / "data"
+
+    def run_file(run_id, why="built", test=False, closed="2026-10-04T12:00:00Z", *canvases):
+        write_json(slack_dir(data) / "runs" / f"{run_id}.json", {
+            "run_id": run_id, "closed_why": why, "test": test, "closed_at": closed
+        })  # fmt: skip
+        for canvas in canvases:
+            write_json(unreadable_dir(data) / run_id / f"{canvas}.json", {})
+
+    assert unreadable_after_last_build(data) == set()
+    run_file("20261004T110000Z", "built", False, "2026-10-04T11:05:00Z", LISTED)
+    assert unreadable_after_last_build(data) == {LISTED}
+    run_file("20261004T120000Z", "built", True, "2026-10-04T12:05:00Z", APPROVED)  # a test
+    run_file("20261004T130000Z", "aborted", False, "2026-10-04T13:05:00Z", APPROVED)
+    assert unreadable_after_last_build(data) == {LISTED}
+    run_file("20261004T140000Z", "built", False, "2026-10-04T14:05:00Z")  # read them all
+    assert unreadable_after_last_build(data) == set()
+    run_file("../oops", "built", False, "2026-10-04T15:05:00Z")  # not a run ID: ignored
+    assert unreadable_after_last_build(data) == set()
+
+
+def test_a_canvas_recorded_and_then_read_in_the_same_run_gives_no_warning(
+    config, start, read_canvas
+):
+    start(config)
+    canvas_unreadable(config, LISTED, "missing", now=T0 + timedelta(minutes=1))
+    read_canvas(config, LISTED)  # a second try worked
+    assert "couldn't be read" not in build(config)
