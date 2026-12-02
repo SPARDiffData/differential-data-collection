@@ -9,12 +9,13 @@ It runs in the producer's own terminal, in this order:
      review. They stop when no new canvas waits, after 3 rounds, or when the producer types
      stop. Then one Google step for every doc listed or approved (#167): one sign-in, whose
      picker shows only those docs, and the fetch; then, if some weren't picked, one offer to
-     sign in again. It ends with one line if every doc was read and nothing went wrong, else
-     every report and how many docs had each result (#172). The last round doesn't skip
-     it, but stop does: no more canvases, sign-in or fetch, and the scrub comes next, with
-     what's collected and approved so far (#165). Without a Google client in ~/.diffdata/, or
-     when the sign-in or fetch fails, it says so and goes on. A doc with no clean copy saved
-     is never scrubbed or pushed
+     sign in again. Ctrl+C while a sign-in waits for Google asks whether to open a new one,
+     twice at most; no goes on to the scrub (#179). It ends with one line if every doc was
+     read and nothing went wrong, else every report and how many docs had each result
+     (#172). The last round doesn't skip it, but stop does: no more canvases, sign-in or
+     fetch, and the scrub comes next, with what's collected and approved so far (#165).
+     Without a Google client in ~/.diffdata/, or when the sign-in or fetch fails, it says so
+     and goes on. A doc with no clean copy saved is never scrubbed or pushed
   5  fetches the opt-out list again, rebuilds if it changed since the build, then scrubs
   6  says how many Google Docs edit histories are ready, which the producer doesn't have to
      read (#175), asks for a typed `push` once they've read the other copies, and pushes this
@@ -147,6 +148,10 @@ NONE_READABLE = (
     "listed in config.toml, so nothing was opened or fetched."
 )
 NONE_LEFT = "None of these docs are listed or approved any more, so no sign-in was opened."
+NEW_SIGN_INS = 2  # how many new sign-ins Ctrl+C at the wait can lead to, in one export (#179)
+PICK_AGAIN = (
+    "Select every doc again, also the ones you picked before, so later exports can read them."
+)
 # How the last lines list the results, in this order.
 RESULTS = (
     google_fetch.READ,
@@ -188,6 +193,11 @@ Claude = Callable[[list[str]], object]
 
 class Stop(Exception):
     """The export stops here. The message says why and what to do."""
+
+
+class GoogleStopped(Exception):
+    """A sign-in was stopped with Ctrl+C, and no new one opened: the Google step ends, and
+    the scrub comes next, as after `stop` (#179)."""
 
 
 def by_a_person() -> bool:
@@ -666,6 +676,7 @@ class GoogleStep:
     # Reports not shown yet, because nothing has gone wrong so far (#172).
     held: list[str] = field(default_factory=list, repr=False)
     clean: bool = True  # False once anything goes wrong, or may have
+    new_sign_ins: int = 0  # opened after a Ctrl+C at the wait (#179)
 
     def show_held(self, say: Say) -> None:
         held, self.held = self.held, []
@@ -699,16 +710,35 @@ class GoogleStep:
         docs = google_fetch.first_docs(config.data_dir, found.docs)
         self.chosen = [doc for doc, _ in docs]
 
-    def sign_in(self, need: list[str], say: Say) -> tuple[list[str], frozenset[str]] | None:
+    def sign_in(
+        self, need: list[str], ask: Ask, say: Say
+    ) -> tuple[list[str], frozenset[str]] | None:
         """One sign-in, showing every chosen doc still listed or approved now. Not opened
-        when none of `need` is. Returns the docs shown and those picked."""
-        _, docs, found = self.now()
-        if not set(need) & set(docs):
-            say(NONE_LEFT if found.approvals_read else NONE_READABLE)
-            return None
-        if count := len(found.unsure & set(docs)):
-            say(google_fetch.unsure_note(count))
-        self.signed = google_signin.sign_in(docs)
+        when none of `need` is. Returns the docs shown and those picked. Ctrl+C while it
+        waits for Google offers a new one, worked out again, NEW_SIGN_INS times in all (#179)."""
+        while True:
+            _, docs, found = self.now()
+            if not set(need) & set(docs):
+                say(NONE_LEFT if found.approvals_read else NONE_READABLE)
+                return None
+            if count := len(found.unsure & set(docs)):
+                say(google_fetch.unsure_note(count))
+            try:
+                self.signed = google_signin.sign_in(docs)
+                break
+            except google_signin.SignInStopped:
+                say("\nThe Google sign-in was stopped, and its link no longer works.")
+            if self.new_sign_ins >= NEW_SIGN_INS:
+                say(f"That's {NEW_SIGN_INS} new sign-ins. The docs are fetched on a later export.")
+                raise GoogleStopped
+            try:
+                answer = fresh(ask, "Open a new Google sign-in? [y/N] ")
+            except EOFError:
+                raise QuestionEnded from None
+            if answer not in ("y", "yes"):
+                raise GoogleStopped
+            self.new_sign_ins += 1
+            say(PICK_AGAIN)
         self.clean &= not self.signed.others
         say(self.signed.report)
         return docs, self.signed.picked
@@ -754,7 +784,7 @@ def keep_going(step: Callable[[], object], say: Say) -> bool:
     try:
         step()
         return True
-    except QuestionEnded:
+    except (QuestionEnded, GoogleStopped):
         raise
     except google_signin.SignInError as e:  # its message never holds the token or an ID
         say(f"{e}\n{GOOGLE_FAILED}")
@@ -764,7 +794,7 @@ def keep_going(step: Callable[[], object], say: Say) -> bool:
     return False
 
 
-def fetch_google(step: GoogleStep, say: Say) -> None:
+def fetch_google(step: GoogleStep, ask: Ask, say: Say) -> None:
     """The fetch, after a sign-in if any doc's newest saved fetch didn't get its current
     text or find it unchanged. If Google refuses the sign-in, one new sign-in, and only the
     docs not read yet are asked for again: the new one may not reach those the first one
@@ -775,14 +805,14 @@ def fetch_google(step: GoogleStep, say: Say) -> None:
         return
     new = [doc for doc in docs if not google_fetch.newest_is_read(config.data_dir, doc)]
     if new:
-        signed = step.sign_in(new, say)
+        signed = step.sign_in(new, ask, say)
         if signed is None:
             return
         docs = signed[0]
     try:
         step.fetch(docs, say)
     except google_signin.SignInError:  # the saved sign-in is gone or ran out: once more
-        signed = step.sign_in(step.unread(docs), say)
+        signed = step.sign_in(step.unread(docs), ask, say)
         if signed is not None:
             step.fetch(step.unread(signed[0]), say)
 
@@ -808,8 +838,8 @@ def offer_retry(step: GoogleStep, ask: Ask, say: Say) -> None:
         raise QuestionEnded from None
     if answer not in ("y", "yes"):
         return
-    say("Select every doc again, also the ones you picked before, so later exports can read them.")
-    signed = step.sign_in(missed, say)
+    say(PICK_AGAIN)
+    signed = step.sign_in(missed, ask, say)
     if signed is not None and (again := set(missed) & signed[1]):
         step.fetch(again, say)
 
@@ -832,9 +862,13 @@ def collect_docs(ask: Ask, say: Say) -> GoogleStep:
     if answer == "stop":
         say("No Google sign-in or fetch. Next: the scrub, with what's collected so far.")
         return step
-    for part in (lambda: fetch_google(step, say), lambda: offer_retry(step, ask, say)):
-        if not keep_going(part, say):
-            step.clean = False
+    try:
+        for part in (lambda: fetch_google(step, ask, say), lambda: offer_retry(step, ask, say)):
+            if not keep_going(part, say):
+                step.clean = False
+    except GoogleStopped:
+        step.clean = False
+        say("No new Google sign-in. Next: the scrub, with what's collected so far.")
     return step
 
 
