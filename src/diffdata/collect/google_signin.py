@@ -20,6 +20,9 @@ And from #167's list:
   1   a picker that isn't filtered: with no docs to show, no sign-in opens
   3   doc IDs or Google's address in any output: only the local page's address is printed
   4   the local page doing more than its job: see LocalPage
+And from #179's: Ctrl+C while waiting for Google's answer, and only then, raises
+SignInStopped, after the local page has closed, so its link no longer works. Each sign-in
+has a new state, verifier and page. Ctrl+C while the token is fetched or saved isn't a stop.
 The standard library does it all: a local page catches Google's answer, and PKCE keeps
 the code useless to anyone who sees it.
 """
@@ -67,10 +70,16 @@ REQUEST_LIMIT = 65536  # the most bytes of a request's line and headers
 LIMIT = 100
 NO_DOCS = "There are no listed or approved Google Docs to show, so no sign-in was opened."
 SIGN_IN_AGAIN = "Sign in again with: diffdata collect google-docs sign-in"
+GREY = "If Google's page stays grey or blank, close the tab, come back here and press Ctrl+C."
 
 
 class SignInError(Exception):
     """The sign-in can't be made or used. The message never holds the token."""
+
+
+class SignInStopped(KeyboardInterrupt):
+    """Ctrl+C while waiting for Google's answer (#179). The local page is closed by then. A
+    KeyboardInterrupt, so anything that doesn't offer a new sign-in stops as before."""
 
 
 @dataclass(frozen=True)
@@ -309,9 +318,11 @@ class LocalPage(http.server.ThreadingHTTPServer):
     def close(self) -> None:
         """Stop answering, and wait for every connection's thread to see that and end."""
         self.closing.set()
-        if self.serving is not None and self.serving.is_alive():  # it may never have started
-            self.serving.join(CLOSE_WAIT)
-        self.server_close()
+        try:
+            if self.serving is not None and self.serving.is_alive():  # it may not have started
+                self.serving.join(CLOSE_WAIT)
+        finally:  # even on a second Ctrl+C: the address stops working
+            self.server_close()
         deadline = time.monotonic() + CLOSE_WAIT
         for thread in self.threads:
             thread.join(max(0.0, deadline - time.monotonic()))
@@ -439,22 +450,28 @@ def sign_in(
         start = page.start(sign_in_link(client, redirect, state, challenge, docs))
         print(
             f"Opening Google's sign-in in your browser. In its list, select every doc (up "
-            f"to {len(docs)}), then allow access. If it doesn't open, visit this address on this "
-            f"computer (it works once):\n{start}",
+            f"to {len(docs)}), then allow access.\n{GREY}\nIf it doesn't open, visit this address "
+            f"on this computer (it works once):\n{start}",
             flush=True,
         )
         try:
             browser(start)
         except Exception:  # the printed address still works
             pass
-        # In short waits: on Windows, Ctrl+C may not be seen until a wait ends.
-        while (left := page.deadline - time.monotonic()) > 0:
-            if page.answered.wait(min(SLICE, left)):
-                break
+        stopped = False
+        try:
+            # In short waits: on Windows, Ctrl+C may not be seen until a wait ends.
+            while (left := page.deadline - time.monotonic()) > 0:
+                if page.answered.wait(min(SLICE, left)):
+                    break
+        except KeyboardInterrupt:  # only here: any answer that came is never used
+            stopped = True
         with page.lock:  # an answer being taken just before the time limit still counts
             answer = page.answer
     finally:
         page.close()
+    if stopped:
+        raise SignInStopped
     if answer is None:  # the tab was closed, or it took longer than WAIT
         raise SignInError(f"No answer from the sign-in page: it timed out. {SIGN_IN_AGAIN}")
     if "error" in answer:

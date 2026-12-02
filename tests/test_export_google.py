@@ -25,6 +25,7 @@ from diffdata.common import export
 from diffdata.discover import references
 
 GONE = "FAKE-DOC-00000000000004"
+STOP = "Ctrl+C while the sign-in waits"  # in Step.picks: this sign-in is stopped (#179)
 
 
 class Step:
@@ -38,12 +39,15 @@ class Step:
         self.picks: list[set[str]] = []
         self.shown: list[set[str]] = []
         self.said: list[str] = []
+        self.asked: list[str] = []
         self.now = WHEN
         real = export.google_fetch.collect
 
         def sign_in(docs):
             self.shown.append(set(docs))
             picked = self.picks.pop(0)
+            if picked == STOP:
+                raise export.google_signin.SignInStopped
             self.google.docs = {d: v for d, v in self.docs.items() if d in picked}
             shown = frozenset(docs)
             return export.google_signin.SignedIn(shown, shown & picked, 0, tmp_path)
@@ -58,9 +62,14 @@ class Step:
         monkeypatch.setattr(export.google_fetch, "collect", collect)
 
     def run(self, *answers: str) -> list[str]:
-        self.said = []
+        self.said, self.asked = [], []
         left = list(answers)
-        step = export.collect_docs(lambda question: left.pop(0), self.said.append)
+
+        def ask(question: str) -> str:
+            self.asked.append(question)
+            return left.pop(0)
+
+        step = export.collect_docs(ask, self.said.append)
         start = len(self.said)
         export.say_results(step, self.said.append)
         assert left == []
@@ -678,3 +687,121 @@ def test_with_no_fetch_the_results_have_their_heading_once(step, tmp_path):
         export.say_results(google_step, step.said.append)
         assert step.said[0] == "\n== Google Docs ==" and step.said.count(step.said[0]) == 1
         assert "  not asked for on this export: 1" in step.said
+
+
+# #179: Ctrl+C while the sign-in waits for Google offers a new sign-in, twice at most
+
+NEW = "Open a new Google sign-in? [y/N] "
+
+
+def test_must_refuse_179_yes_after_ctrl_c_opens_a_new_sign_in_and_reads_the_docs(step, tmp_path):
+    approve(tmp_path, DOC, OTHER)
+    step.docs = {DOC: step.google.doc(), OTHER: step.google.doc()}
+    step.picks = [STOP, {DOC, OTHER}]
+    results = step.run("", "y")
+    assert step.asked[1:] == [NEW] and len(step.shown) == 2
+    assert export.PICK_AGAIN in step.said
+    assert step.said.index(export.PICK_AGAIN) > step.said.index(
+        "\nThe Google sign-in was stopped, and its link no longer works."
+    )
+    assert results == ["Google Docs: 2 of 2 read."] and step.copies() == {DOC, OTHER}
+
+
+def test_must_refuse_179_the_new_sign_in_shows_only_docs_still_approved(
+    step, tmp_path, monkeypatch
+):
+    approve(tmp_path, DOC, OTHER)
+    step.docs = {DOC: step.google.doc(), OTHER: step.google.doc()}
+    step.picks = [STOP, {DOC, OTHER}]
+    sign_in = export.google_signin.sign_in
+
+    def withdrawn_after_the_first(docs):
+        try:
+            return sign_in(docs)
+        except export.google_signin.SignInStopped:  # withdrawn before the new one opens
+            decide(tmp_path, (f"google:{OTHER}", "withdrawn"))
+            raise
+
+    monkeypatch.setattr(export.google_signin, "sign_in", withdrawn_after_the_first)
+    step.run("", "y")
+    assert step.shown == [{DOC, OTHER}, {DOC}]
+    assert not any(OTHER in url for url in step.google.urls())
+
+
+@pytest.mark.parametrize("answer", ["", "n", "no", "anything"])
+def test_must_refuse_179_no_or_enter_goes_on_to_the_scrub_without_a_fetch(step, tmp_path, answer):
+    approve(tmp_path, DOC, OTHER)
+    step.docs = {DOC: step.google.doc(), OTHER: step.google.doc()}
+    step.picks = [STOP]
+    results = step.run("", answer)
+    assert step.asked[1:] == [NEW] and len(step.shown) == 1  # and no "weren't picked" offer
+    assert step.google.requests == [] and fetches(tmp_path) == []
+    assert "No new Google sign-in. Next: the scrub, with what's collected so far." in step.said
+    assert export.PICK_AGAIN not in step.said
+    assert results == [
+        "Google files listed or approved: 2. On this export:",
+        "  read: 0",
+        "  not asked for on this export: 2",
+        "Not read on this export: 2. Using the copy from an earlier fetch: 0. Never fetched, "
+        "so not scrubbed or pushed: 2.",
+    ]
+
+
+def test_must_refuse_179_at_most_two_new_sign_ins_in_one_export(step, tmp_path):
+    approve(tmp_path, DOC)
+    step.docs = {DOC: step.google.doc()}
+    step.picks = [STOP, STOP, STOP]
+    results = step.run("", "y", "y")
+    assert step.asked[1:] == [NEW, NEW] and len(step.shown) == 3  # no third question
+    assert "That's 2 new sign-ins. The docs are fetched on a later export." in step.said
+    assert "  not asked for on this export: 1" in results and fetches(tmp_path) == []
+
+
+def test_must_refuse_179_the_two_count_across_the_retry_for_docs_not_picked(step, tmp_path):
+    approve(tmp_path, DOC, OTHER)
+    step.docs = {DOC: step.google.doc(), OTHER: step.google.doc()}
+    # One new sign-in at the first, then the "weren't picked" one is stopped twice.
+    step.picks = [STOP, {DOC}, STOP, STOP]
+    results = step.run("", "y", "y", "y")
+    assert step.asked[1] == NEW and "weren't picked" in step.asked[2]
+    assert step.asked[3:] == [NEW] and len(step.shown) == 4  # no third question
+    assert "That's 2 new sign-ins. The docs are fetched on a later export." in step.said
+    assert "  read: 1" in results and "  not picked at sign-in: 1" in results
+
+
+@pytest.mark.parametrize("ending", [KeyboardInterrupt, EOFError])
+def test_must_refuse_179_ctrl_c_or_ctrl_d_at_the_question_ends_the_export(step, tmp_path, ending):
+    approve(tmp_path, DOC)
+    step.docs = {DOC: step.google.doc()}
+    step.picks = [STOP, {DOC}]
+    answers = iter([""])
+
+    def ask(question):
+        if question == NEW:
+            raise ending
+        return next(answers)
+
+    expected = KeyboardInterrupt if ending is KeyboardInterrupt else export.QuestionEnded
+    with pytest.raises(expected) as raised:
+        export.collect_docs(ask, step.said.append)
+    assert not isinstance(raised.value, export.google_signin.SignInStopped)
+    assert len(step.shown) == 1 and fetches(tmp_path) == []
+
+
+@pytest.mark.parametrize("where", ["sign-in", "fetch"])
+def test_must_refuse_179_ctrl_c_anywhere_else_ends_the_export_as_before(
+    step, tmp_path, monkeypatch, where
+):
+    approve(tmp_path, DOC)
+    step.docs = {DOC: step.google.doc()}
+    step.picks = [{DOC}]
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    target = "sign_in" if where == "sign-in" else "collect"
+    module = export.google_signin if where == "sign-in" else export.google_fetch
+    monkeypatch.setattr(module, target, interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        step.run("")
+    assert step.asked == [step.asked[0]] and NEW not in step.asked

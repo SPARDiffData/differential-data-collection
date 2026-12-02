@@ -1197,3 +1197,131 @@ def test_ctrl_c_while_waiting_stops_the_sign_in_and_closes_the_page(home, monkey
     with pytest.raises(KeyboardInterrupt):
         sign_in(DOCS, home, browser=lambda address: None, timeout=10)
     assert local_threads() == []
+
+
+# #179: Ctrl+C while waiting stops only this sign-in, and a new one starts afresh
+
+
+def interrupt(*args, **kwargs):
+    raise KeyboardInterrupt
+
+
+def stop_waits(monkeypatch, pages: int = 1) -> list:
+    """The first `pages` pages get Ctrl+C at their first wait, as on Windows, where it's
+    seen when a short wait ends. Returns each page started."""
+    start = google_signin.LocalPage.start
+    started = []
+
+    def start_page(page, link):
+        started.append(page)
+        if len(started) <= pages:
+            page.answered.wait = interrupt
+        return start(page, link)
+
+    monkeypatch.setattr(google_signin.LocalPage, "start", start_page)
+    return started
+
+
+def refused(address: str) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", urllib.parse.urlparse(address).port), timeout=2)
+    except OSError:
+        return True
+    return False
+
+
+def test_must_refuse_179_the_grey_page_line_shows_before_the_wait(home, capsys):
+    shown = []
+    opened = browser(PICKED)
+
+    def open_address(address):
+        shown.append(capsys.readouterr().out)  # what's on screen when the browser opens
+        opened(address)
+
+    sign_in(DOCS, home, opener=FakeGoogle(granted()), browser=open_address, timeout=10)
+    (before,) = shown
+    assert google_signin.GREY in before and google_signin.GREY.endswith("press Ctrl+C.")
+    shown = before + capsys.readouterr().out
+    assert TOKEN not in shown and REFRESH not in shown and "FAKE-CODE" not in shown
+    assert not any(doc in shown for doc in DOCS) and "accounts.google.com" not in shown
+
+
+def test_must_refuse_179_ctrl_c_while_waiting_stops_and_never_uses_an_answer(
+    home, monkeypatch, capsys
+):
+    stop_waits(monkeypatch)
+    google = FakeGoogle(granted())
+    opened = browser(PICKED)  # Google's answer comes before the Ctrl+C: it's still not used
+    with pytest.raises(google_signin.SignInStopped):
+        sign_in(DOCS, home, opener=google, browser=opened, timeout=10)
+    assert google.requests == [] and not (home / "google-token.json").exists()
+    (address,) = opened.opened
+    assert refused(address) and local_threads() == []
+    printed = capsys.readouterr()
+    assert not any(doc in printed.out + printed.err for doc in DOCS)
+
+
+def test_must_refuse_179_a_new_sign_in_has_a_new_link_and_the_old_one_is_refused(home, monkeypatch):
+    pages = stop_waits(monkeypatch)
+    google = FakeGoogle(granted())
+    opened = browser()
+    with pytest.raises(google_signin.SignInStopped):
+        sign_in(DOCS, home, opener=google, browser=opened, timeout=10)
+    first = opened.opened[0]
+    # Google's answer to the first sign-in can't reach anything now.
+    answer = urllib.parse.urlencode({"state": opened.links[0]["state"], "code": "FAKE-CODE"})
+    assert refused(first)
+    with pytest.raises(OSError):
+        ask(first, f"/?{answer}")
+    opened = browser(PICKED)
+    signed = sign_in(DOCS, home, opener=google, browser=opened, timeout=10)
+    assert signed.picked == {"FAKE-DOC-0001", "FAKE-DOC-0002"}
+    old, new = pages
+    assert new.state != old.state and new.start_path != old.start_path
+    assert opened.opened[0] != first
+    (link,) = opened.links
+    assert link["state"] == new.state and link["redirect_uri"] == new.address
+    assert link["file_ids"] == ",".join(DOCS)  # the same filter, worked out by the caller
+    (request,) = google.requests  # only the new sign-in's code was swapped, with a new verifier
+    challenge = google_signin.base64.urlsafe_b64encode(
+        google_signin.hashlib.sha256(google.form()["code_verifier"].encode()).digest()
+    )
+    assert challenge.rstrip(b"=").decode() == link["code_challenge"]
+
+
+@pytest.mark.parametrize("when", ["swapping the code", "saving the token"])
+def test_must_refuse_179_ctrl_c_after_the_answer_isnt_a_stop_and_saves_nothing(
+    home, monkeypatch, when
+):
+    google = FakeGoogle(granted())
+    if when == "swapping the code":
+        google = interrupt
+    else:
+        monkeypatch.setattr(google_signin.os, "replace", interrupt)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        sign_in(DOCS, home, opener=google, browser=browser(PICKED), timeout=10)
+    assert not isinstance(raised.value, google_signin.SignInStopped)
+    assert not (home / "google-token.json").exists() and list(home.glob(".saving-*")) == []
+
+
+def test_must_refuse_179_a_second_ctrl_c_while_the_page_closes_still_closes_it(home, monkeypatch):
+    start = google_signin.LocalPage.start
+    pages = []
+
+    def start_page(page, link):
+        started = start(page, link)
+        page.answered.wait = interrupt
+        serving = page.serving
+        # The second Ctrl+C comes while close() waits for the page's thread.
+        page.serving = types.SimpleNamespace(is_alive=serving.is_alive, join=interrupt)
+        pages.append(serving)
+        return started
+
+    monkeypatch.setattr(google_signin.LocalPage, "start", start_page)
+    opened = browser()
+    with pytest.raises(KeyboardInterrupt):
+        sign_in(DOCS, home, browser=opened, timeout=10)
+    assert refused(opened.opened[0])
+    (serving,) = pages
+    serving.join(5)
+    assert not serving.is_alive()
