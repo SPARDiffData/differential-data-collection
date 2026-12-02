@@ -39,6 +39,7 @@ Layout under the data folder:
   slack/inbox/<channel-id>/<run-id>/<tool>-<call>.json   one raw channel or thread read
   slack/inbox/<channel-id>/<run-id>/search_messages-<call>.json   one message search's threads
   slack/left_out.json                              who opted out, by ID and name, for the scrub
+  slack/unreadable-canvases/<run-id>/<canvas-id>.json   a canvas Slack refused or couldn't find
 """
 
 import hashlib
@@ -56,6 +57,7 @@ from pathlib import Path
 
 from diffdata.collect import slack_canvas
 from diffdata.common.config import (
+    CANVAS_ID,
     CHANNEL_ID,
     NO_NOTICE,
     Config,
@@ -132,6 +134,10 @@ UNIX_TIME = re.compile(r"[0-9]{1,10}")
 # A channel read starts with "Channel: #name (ID)". The hook checks it against the run, so a
 # wrong ID chosen by Claude can't bring in a channel that wasn't opted in (CON-1).
 CHANNEL_HEADER = re.compile(r"Channel: #(?P<name>[^\s()]+) \((?P<id>[A-Z0-9]+)\)")
+# Why a canvas read failed when the export may record it and carry on (#179): Slack refused
+# access, or couldn't find the canvas. /slack-export maps a few exact error codes to these
+# words, and passes only the word, never Slack's error text. Any other error stops it.
+UNREADABLE_KINDS = ("refused", "missing")
 
 
 class SlackExportError(Exception):
@@ -549,6 +555,49 @@ def abort(config: Config, now: datetime | None = None) -> str:
         return "No export run is open."
     close_run(config.data_dir, run, "aborted", now)
     return f"Closed export run {run.run_id}. Results already saved stay in the inbox."
+
+
+def unreadable_dir(data: Path) -> Path:
+    return slack_dir(data) / "unreadable-canvases"
+
+
+def canvas_unreadable(
+    config: Config, canvas_id: str, kind: str, now: datetime | None = None
+) -> str:
+    """Record that Slack refused a canvas read or couldn't find the canvas, so the export
+    carries on and the build warns (#179). Only for a canvas this run reads: one canvases-due
+    listed, and in a test run only the first. The record holds the canvas ID, the time and
+    the kind, never Slack's error text. The approvals file isn't touched, and the canvas
+    stays due, since it has no new saved read: the next export tries it again."""
+    now = now or datetime.now(UTC)
+    run = open_run(config.data_dir)
+    if run is None or is_expired(run, now):
+        raise SlackExportError("No export run is open, so nothing was recorded. Stop the export.")
+    if kind not in UNREADABLE_KINDS:
+        raise SlackExportError(
+            'The kind must be "refused" or "missing", so nothing was recorded. Stop the export.'
+        )
+    reading = run.due or []
+    if run.test:
+        reading = reading[:1]  # a test run reads only the first canvas
+    if (
+        canvas_id not in reading
+        or canvas_id not in run.canvases
+        or not CANVAS_ID.fullmatch(canvas_id)
+    ):
+        raise SlackExportError(
+            "This canvas isn't one canvases-due listed for this run to read, so nothing was "
+            "recorded (CON-1). Stop the export."
+        )
+    record = {"canvas_id": canvas_id, "recorded_at": utc_iso(now), "kind": kind}
+    try:
+        write_json(unreadable_dir(config.data_dir) / run.run_id / f"{canvas_id}.json", record)
+    except OSError as e:
+        raise SlackExportError(f"Couldn't record the canvas, so stop the export: {e}") from e
+    return (
+        "Recorded 1 canvas that couldn't be read. The build warns about it, and the next export "
+        "tries it again. Go on with the next canvas."
+    )
 
 
 def save(config: Config, payload: bytes, now: datetime | None = None) -> int:

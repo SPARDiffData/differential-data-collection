@@ -52,6 +52,7 @@ from diffdata.discover.slack_inbox import (
     run_channel_names,
     run_path,
     slack_dir,
+    unreadable_dir,
     write_json,
 )
 from diffdata.discover.slack_joins import is_held, late_joiners, left_out_stamp
@@ -251,6 +252,21 @@ def build(config: Config) -> str:
                 report.append(
                     f"This run saved reads for {saved(run.due)} of {len(run.due)} due "
                     f"canvas(es), {len(run.canvases)} listed or approved."
+                )
+            # Recorded by `canvas-unreadable` (#179): counts only. Start points don't depend
+            # on canvases, and the approvals file is never touched.
+            recorded = unreadable_dir(data) / run.run_id
+            unreadable = [p for p in recorded.glob("*.json") if not saved([p.stem])]
+            if len(unreadable) == 1:
+                report.append(
+                    "1 canvas couldn't be read: Slack refused access or couldn't find it. If it "
+                    "was deleted or you no longer have access, withdraw it at the next review."
+                )
+            elif unreadable:
+                report.append(
+                    f"{len(unreadable)} canvases couldn't be read: Slack refused access or "
+                    "couldn't find them. If they were deleted or you no longer have access, "
+                    "withdraw them at the next review."
                 )
         report += start_point_report(run.run_id, list(run.channels), outcomes)
         close_run(data, run, "built")

@@ -149,6 +149,8 @@ By hand: `uv run diffdata discover slack build` rebuilds the export from what's 
 
 The first run after updating reads every canvas once, since their earlier reads have no size on record.
 
+**A deleted or locked canvas doesn't stop the export.** If Slack refuses access to a canvas, or can't find it, Claude records that and carries on. The record, in `slack/unreadable-canvases/` in your data folder, holds only the canvas ID, the time and which of the two it was, never Slack's message. The build then warns: `1 canvas couldn't be read: Slack refused access or couldn't find it. If it was deleted or you no longer have access, withdraw it at the next review.` For a canvas listed in `config.toml`, remove it from `slack_canvases` instead. Nothing is withdrawn for you, and the next export tries the canvas again, in case the problem was temporary. Any other error, such as a rate limit or a sign-in problem, still stops the export.
+
 Links in a canvas (Docs, images, other canvases) stay links: nothing fetches them, and they're listed in `references/references.md`. Canvas comments aren't collected yet (COL-3).
 
 ## Collect Google Docs (COL-4, COL-5)

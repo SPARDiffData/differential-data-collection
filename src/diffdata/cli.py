@@ -87,6 +87,8 @@ SLACK_STEPS = {
     "check": "Stop a Slack read the open run doesn't name (run by the /slack-export hook).",
     "save": "Save one Slack result from stdin to the inbox (run by the /slack-export hook).",
     "canvases-due": "List the canvases this run should read, and why (run by /slack-export).",
+    "canvas-unreadable": "Record that Slack refused a due canvas or couldn't find it, so the "
+    "export goes on (run by /slack-export).",
     "build": "Build the message store and the markdown view from the inbox, then close the run.",
     "abort": "Close the open export run without building.",
     "finished": "Tell diffdata export that Claude has finished (run by the Stop hook; only "
@@ -205,6 +207,9 @@ def add_discover_sources(discover: argparse.ArgumentParser) -> None:
             step.add_argument("--full", action="store_true", help=full_help)
             test_help = "A test run (/slack-export test), so diffdata export can tell it apart."
             step.add_argument("--test", action="store_true", help=test_help)
+        if name == "canvas-unreadable":
+            step.add_argument("canvas_id", metavar="CANVAS_ID")
+            step.add_argument("kind", metavar="refused|missing")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -380,6 +385,8 @@ def run_slack_step(args: argparse.Namespace) -> int:
             report = slack_inbox.abort(config)
         elif args.step == "canvases-due":
             report = slack_export.canvases_due(config)
+        elif args.step == "canvas-unreadable":
+            report = slack_inbox.canvas_unreadable(config, args.canvas_id, args.kind)
         else:
             report = slack_export.build(config)
     except (ConfigError, UnsafeDataDirError, slack_inbox.SlackExportError) as e:
