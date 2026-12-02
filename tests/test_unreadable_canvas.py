@@ -359,8 +359,9 @@ def test_the_warning_is_never_left_out_of_the_short_message():
     step = body[body.index("9. **Build.**") : body.index("10. **Waiting for review.**")]
     assert "(a canvas read recorded under step 8 doesn't count as a failure)" in step
     assert (
-        "The line with `couldn't be read: Slack refused access` is a warning: always copy it."
-        in (step)
+        "The line with `couldn't be read: Slack refused access` is a warning: always copy it "
+        "whole, with the command it ends with. That command is for after the export, so step "
+        "11's \"no commands\" doesn't apply to it." in step
     )
     routine = step[step.index("Leave out only these routine lines") :].split(".")[0]
     assert "couldn't be read" not in routine
@@ -387,7 +388,7 @@ def test_only_the_newest_built_run_not_a_test_counts_for_the_rounds(tmp_path):
     assert unreadable_after_last_build(data) == {LISTED}
     run_file("20261004T140000Z", "built", False, "2026-10-04T14:05:00Z")  # read them all
     assert unreadable_after_last_build(data) == set()
-    run_file("../oops", "built", False, "2026-10-04T15:05:00Z")  # not a run ID: ignored
+    run_file("not-a-run", "built", False, "2026-10-04T15:05:00Z", LISTED)  # ignored
     assert unreadable_after_last_build(data) == set()
 
 
