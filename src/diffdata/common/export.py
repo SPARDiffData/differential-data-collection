@@ -937,7 +937,10 @@ def collect_canvases(config, claude: Claude, command: list[str], ask: Ask, say: 
         heading("Review", say)
         ask_review(config, ask, say)
         canvases = set(approvals.approved_canvases(config) or ())
+        # No round just for a canvas the last run couldn't read: it would fail the same way
+        # (#179). A round for another canvas still tries it, and warns again.
         canvases -= references.canvases_read(data) | tried
+        canvases -= slack_inbox.unreadable_after_last_build(data)
         if not canvases:
             return True
         if number == ROUNDS:
